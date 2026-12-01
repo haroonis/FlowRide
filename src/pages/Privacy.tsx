@@ -19,6 +19,7 @@ export default function Privacy() {
         <li><b>Drivers:</b> name, the area you leave from (not your address), departure time, seats, optional notes, and your mobile number.</li>
         <li><b>Riders:</b> name, area, how many people, an optional message, and your mobile number.</li>
         <li>Whether you're happy to be contacted on WhatsApp.</li>
+        <li><b>Only if you turn on alerts:</b> the push address your browser gives us, so we can send you a notification. It's encrypted, deleted with your entry, and the alerts themselves contain no names or details.</li>
       </ul>
       <p>We don't collect email addresses, exact addresses, GPS location or payment details.</p>
 

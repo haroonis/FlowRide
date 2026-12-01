@@ -35,6 +35,7 @@ async function getApi(env: Env): Promise<Hono> {
       vault: await createVault(fromBase64(env.DATA_KEY)),
       config: configFromEnv(env),
       clientIp: c => c.req.header('CF-Connecting-IP') ?? 'unknown', // set by Cloudflare; can't be spoofed
+      background: (c, work) => c.executionCtx.waitUntil(work),       // finish alerts after replying
     });
   }
   return api;

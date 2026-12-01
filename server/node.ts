@@ -55,6 +55,7 @@ const trustProxy = !!process.env.TRUST_PROXY;
 
 const api = createApi({
   db, vault, config,
+  background: (_c, work) => { void work; }, // Node keeps running, so just let it finish
   clientIp: c => {
     const remote = getConnInfo(c).remote.address ?? 'unknown';
     // Behind Caddy/nginx on the same machine, the last X-Forwarded-For entry is the real visitor.

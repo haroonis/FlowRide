@@ -102,13 +102,16 @@ export function ContactButtons({ contact, message }: { contact: Contact; message
   );
 }
 
-export function StatusPill({ status }: { status: string }) {
+export function StatusPill({ status, viewer = 'rider' }: { status: string; viewer?: 'driver' | 'rider' }) {
   const s: Record<string, string> = {
     pending: 'bg-amber-100 text-amber-900', accepted: 'bg-emerald-100 text-emerald-900',
     declined: 'bg-slate-200 text-slate-700', cancelled: 'bg-slate-200 text-slate-700',
   };
-  const label: Record<string, string> = { pending: 'Waiting for driver', accepted: 'Confirmed', declined: 'Declined', cancelled: 'Cancelled' };
-  return <span className={cx('inline-block rounded-full px-2.5 py-1 text-xs font-bold', s[status])}>{label[status] ?? status}</span>;
+  const label: Record<string, string> = {
+    pending: viewer === 'driver' ? 'Needs your reply' : 'Waiting for driver',
+    accepted: 'Confirmed', declined: 'Declined', cancelled: 'Cancelled',
+  };
+  return <span className={cx('inline-block shrink-0 whitespace-nowrap rounded-full px-2.5 py-1 text-xs font-bold', s[status])}>{label[status] ?? status}</span>;
 }
 
 export function Logo() {

@@ -7,6 +7,7 @@ import { purgeExpired } from './db.ts';
 import { newId, newToken, safeEqual, sha256Hex, type Vault } from './crypto.ts';
 import { normalisePhone } from './phone.ts';
 import { SECURITY_HEADERS } from './headers.ts';
+import { checkEndpoint, createPusher } from './push.ts';
 
 export interface Config {
   adminToken: string | null;
@@ -20,6 +21,7 @@ export interface Config {
   linkMaxFails: number;      // unknown private links per IP per 15 minutes
   seedDemo: boolean;
   hosting: string | null;    // named in the privacy notice, e.g. 'Cloudflare, Inc. (data stored in the EU)'
+  pushTestHost: string | null; // automated tests only: lets alerts go to a local fake push service
 }
 
 export interface Deps {
@@ -28,6 +30,8 @@ export interface Deps {
   config: Config;
   /** The visitor's IP address, as seen by the host. Only ever stored as a keyed hash. */
   clientIp: (c: Context) => string;
+  /** Runs work after the reply is sent (Workers: waitUntil). */
+  background?: (c: Context, work: Promise<unknown>) => void;
 }
 
 /** Reads settings from environment variables (Node) or Worker vars/secrets (Cloudflare). */
@@ -51,6 +55,7 @@ export function configFromEnv(env: Record<string, unknown>): Config {
     linkMaxFails: Number(s('LINK_MAX_FAILS') ?? 30),
     seedDemo: s('SEED_DEMO') !== '0',
     hosting: s('HOSTING_PROVIDER') ?? null,
+    pushTestHost: s('PUSH_TEST_HOST') ?? null,
   };
 }
 
@@ -121,8 +126,23 @@ export async function seedDemoOnce(db: Db) {
 
 // ---------- the API ----------
 
-export function createApi({ db, vault, config, clientIp }: Deps) {
+export function createApi({ db, vault, config, clientIp, background }: Deps) {
   const app = new Hono();
+  const pusher = createPusher(db, vault, config.securityEmail);
+  const later = (c: Context, work: Promise<unknown>) => {
+    const safe = work.catch(e => console.error('Alert failed:', (e as Error)?.message));
+    if (background) background(c, safe);
+  };
+
+  // Alerts: an empty push to every device registered for the given lift(s) or request(s).
+  async function alert(where: 'offer_id' | 'request_id', ids: string[]) {
+    if (!ids.length) return;
+    const subs = await db.all<{ id: string; endpoint: string }>(
+      `SELECT id, endpoint FROM push_subs WHERE ${where} IN (${ids.map(() => '?').join(',')})`, ...ids);
+    await Promise.all(subs.map(async sub => {
+      if (await pusher.send(await vault.decrypt(sub.endpoint)) === 'gone') await db.run(`DELETE FROM push_subs WHERE id = ?`, sub.id);
+    }));
+  }
 
   app.use('*', async (c, next) => {
     await next();
@@ -186,10 +206,11 @@ export function createApi({ db, vault, config, clientIp }: Deps) {
 
   // ---------- public ----------
 
-  app.get('/api/config', c => reply(c, {
+  app.get('/api/config', async c => reply(c, {
     controllerName: config.controllerName, privacyEmail: config.privacyEmail,
     retentionDays: config.retentionDays, publicUrl: config.publicUrl ?? new URL(c.req.url).origin,
     hosting: config.hosting,
+    pushKey: await pusher.publicKey().catch(() => null),
   }));
 
   app.get('/api/events', async c => {
@@ -256,6 +277,7 @@ export function createApi({ db, vault, config, clientIp }: Deps) {
       if (/UNIQUE/i.test(String((err as Error)?.message))) throw new HttpError(409, 'You have already requested this lift');
       throw err;
     }
+    later(c, alert('offer_id', [o.id]));
     return reply(c, { id, token }, 201);
   });
 
@@ -291,6 +313,7 @@ export function createApi({ db, vault, config, clientIp }: Deps) {
         kind: 'offer', event: publicEvent(event),
         offer: { ...rest, phone: '+' + await vault.decrypt(ph), whatsapp: !!whatsapp, seats_left: await seatsLeft(offer.id) },
         requests,
+        alerts: (await db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM push_subs WHERE offer_id = ?`, offer.id))?.n ?? 0,
       };
     }
     const r = o.row;
@@ -307,6 +330,7 @@ export function createApi({ db, vault, config, clientIp }: Deps) {
         seats_left: Math.max(0, await seatsLeft(offer.id)),
         ...(r.status === 'accepted' ? { contact: await contact(offer) } : {}),
       },
+      alerts: (await db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM push_subs WHERE request_id = ?`, r.id))?.n ?? 0,
     };
   }
 
@@ -333,14 +357,15 @@ export function createApi({ db, vault, config, clientIp }: Deps) {
         if (!r) throw new HttpError(404, 'Request not found');
         if (r.status === 'cancelled') throw new HttpError(409, 'The rider cancelled this request');
         if (r.status !== 'accepted') throw new HttpError(409, 'Not enough seats left to accept this request');
-      }
+      } else later(c, alert('request_id', [id]));
     } else {
       const { changes } = await db.run(`UPDATE requests SET status = 'declined', updated_at = ${NOW_SQL}
-        WHERE id = ? AND offer_id = ? AND status IN ('pending','accepted','declined')`, id, o.row.id);
+        WHERE id = ? AND offer_id = ? AND status IN ('pending','accepted')`, id, o.row.id);
       if (!changes) {
         const r = await db.first<RequestRow>(`SELECT status FROM requests WHERE id = ? AND offer_id = ?`, id, o.row.id);
-        throw r ? new HttpError(409, 'The rider cancelled this request') : new HttpError(404, 'Request not found');
-      }
+        if (!r) throw new HttpError(404, 'Request not found');
+        if (r.status === 'cancelled') throw new HttpError(409, 'The rider cancelled this request');
+      } else later(c, alert('request_id', [id]));
     }
     return reply(c, await describe(o));
   });
@@ -348,19 +373,50 @@ export function createApi({ db, vault, config, clientIp }: Deps) {
   app.post('/api/me/cancel', async c => {
     const o = await owner(c);
     if (o.kind !== 'request') throw new HttpError(400, 'Drivers can withdraw by deleting their lift');
-    await db.run(`UPDATE requests SET status = 'cancelled', updated_at = ${NOW_SQL} WHERE id = ?`, o.row.id);
+    const { changes } = await db.run(`UPDATE requests SET status = 'cancelled', updated_at = ${NOW_SQL} WHERE id = ? AND status IN ('pending','accepted')`, o.row.id);
+    if (changes) later(c, alert('offer_id', [o.row.offer_id]));
     return reply(c, await describe(await owner(c)));
   });
 
   // Right to erasure: removes the entry and (for drivers) every request made to it.
   app.delete('/api/me', async c => {
     const o = await owner(c);
+    if (o.kind === 'offer') {
+      // Tell riders before their entries disappear; they'll see the lift has gone.
+      const riders = await db.all<{ id: string }>(`SELECT id FROM requests WHERE offer_id = ? AND status IN ('pending','accepted')`, o.row.id);
+      await alert('request_id', riders.map(r => r.id)).catch(() => {});
+    }
     if (o.kind === 'offer') await db.batch([
       { sql: `DELETE FROM requests WHERE offer_id = ?`, params: [o.row.id] },
       { sql: `DELETE FROM offers WHERE id = ?`, params: [o.row.id] },
     ]);
     else await db.run(`DELETE FROM requests WHERE id = ?`, o.row.id);
     return reply(c, { deleted: true });
+  });
+
+  // Alerts on this device for this lift/request. Turned on by the person, with the browser's own permission prompt.
+  app.post('/api/me/push', async c => {
+    const o = await owner(c);
+    const b = await readJson(c);
+    const endpoint = checkEndpoint(b.endpoint, config.pushTestHost);
+    if (!endpoint) throw new HttpError(400, 'That is not a browser push address');
+    const mac = await vault.blindIndex(endpoint);
+    const [offerId, requestId] = o.kind === 'offer' ? [o.row.id, null] : [null, o.row.id];
+    const exists = await db.first(`SELECT 1 FROM push_subs WHERE endpoint_hmac = ? AND COALESCE(offer_id,'') = ? AND COALESCE(request_id,'') = ?`, mac, offerId ?? '', requestId ?? '');
+    if (!exists) {
+      const col = o.kind === 'offer' ? 'offer_id' : 'request_id';
+      // At most 5 devices per booking: drop the oldest.
+      await db.run(`DELETE FROM push_subs WHERE id IN (SELECT id FROM push_subs WHERE ${col} = ? ORDER BY created_at DESC LIMIT -1 OFFSET 4)`, o.row.id);
+      await db.run(`INSERT OR IGNORE INTO push_subs (id, offer_id, request_id, endpoint, endpoint_hmac) VALUES (?,?,?,?,?)`,
+        newId(), offerId, requestId, await vault.encrypt(endpoint), mac);
+    }
+    return reply(c, { alerts: true }, 201);
+  });
+
+  app.delete('/api/me/push', async c => {
+    const o = await owner(c);
+    await db.run(`DELETE FROM push_subs WHERE ${o.kind === 'offer' ? 'offer_id' : 'request_id'} = ?`, o.row.id);
+    return reply(c, { alerts: false });
   });
 
   // ---------- organisers ----------

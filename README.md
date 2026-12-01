@@ -47,7 +47,7 @@ The same code also runs as a normal Node server, with SQLite in a single file:
 ## Tests
 
 ```bash
-npm run build && npm test                         # 145 tests against the Node host
+npm run build && npm test                         # 159 tests against the Node host
 FLOWRIDE_TARGET=worker npm test                   # the same tests against Cloudflare Workers (local D1)
 ```
 

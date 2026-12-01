@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Bell, Check, Copy, Download, MessageCircle, Trash2, X } from 'lucide-react';
+import { Bell, BellOff, BellRing, Car, Check, Copy, Download, MessageCircle, Trash2, UserRound, Users, X } from 'lucide-react';
+import type { ReactNode } from 'react';
+import { alertSupport, alertsWanted, disableAlerts, enableAlerts, syncAlerts } from '../alerts';
 import { api, ApiError, type MeView, type OfferView, type RequestView } from '../api';
 import { fmt12, fmtWhen, manageUrl, waShare } from '../format';
 import { linkProps } from '../router';
@@ -19,14 +21,17 @@ export default function MyRides() {
 
   const refresh = useCallback(async (silent = false) => {
     const saved = loadSaved();
+    let removed = 0;
     const result = await Promise.all(saved.map(async s => {
       try { return { saved: s, view: await api.me(s.token) }; }
       catch (e) {
-        if (e instanceof ApiError && e.status === 404) { forget(s.token); return null; } // deleted or auto-purged
+        if (e instanceof ApiError && e.status === 404) { forget(s.token); removed++; return null; } // deleted or auto-purged
         return { saved: s, error: (e as Error).message };
       }
     }));
     const list = result.filter(Boolean) as Item[];
+    if (removed) showToast(removed === 1 ? 'A lift you were part of has been cancelled or has ended' : `${removed} lifts have been cancelled or have ended`);
+    syncAlerts(list.map(i => i.saved.token)).catch(() => {});
     // Tell the user when something changed since the last check.
     let changed = false;
     for (const it of list) {
@@ -66,18 +71,75 @@ export default function MyRides() {
           <a {...linkProps('/')} className="inline-block font-semibold text-brand">Find an event →</a>
         </div>
       )}
-      <ul className="space-y-4">
-        {items.map(it => (
-          <li key={it.saved.token}>
-            {it.error ? <Alert>{it.saved.title}: {it.error}</Alert>
-              : it.view!.kind === 'offer'
-                ? <OfferCard token={it.saved.token} view={it.view as OfferView} onChange={() => refresh(true)} toast={showToast} />
-                : <RequestCard token={it.saved.token} view={it.view as RequestView} onChange={() => refresh(true)} toast={showToast} />}
-          </li>
-        ))}
-      </ul>
+      {items.length > 0 && <AlertsPanel tokens={items.map(i => i.saved.token)} toast={showToast} />}
+      {items.filter(i => i.error).map(it => <Alert key={it.saved.token}>{it.saved.title}: {it.error}</Alert>)}
+      <RoleSection
+        role="driver" title="You're driving" icon={<Car className="h-5 w-5" />}
+        hint="Riders who ask for a seat appear here. Accept them to swap numbers."
+        items={items.filter(i => i.view?.kind === 'offer')}
+        render={it => <OfferCard token={it.saved.token} view={it.view as OfferView} onChange={() => refresh(true)} toast={showToast} />}
+      />
+      <RoleSection
+        role="rider" title="Your lifts as a passenger" icon={<UserRound className="h-5 w-5" />}
+        hint="When a driver accepts you, their number appears here."
+        items={items.filter(i => i.view?.kind === 'request')}
+        render={it => <RequestCard token={it.saved.token} view={it.view as RequestView} onChange={() => refresh(true)} toast={showToast} />}
+      />
       {items.length > 0 && <p className="flex items-center gap-2 text-xs text-slate-500"><Bell className="h-4 w-4" />This page updates automatically while it's open.</p>}
       {toast}
+    </div>
+  );
+}
+
+// Driver = blue with a car; passenger = purple with a person. Used for section headers and card badges.
+const ROLE = {
+  driver: { badge: 'bg-sky-100 text-sky-900', border: 'border-l-sky-500', label: "You're driving", Icon: Car },
+  rider: { badge: 'bg-violet-100 text-violet-900', border: 'border-l-violet-500', label: "You're a passenger", Icon: UserRound },
+} as const;
+
+function RoleSection({ role, title, icon, hint, items, render }: { role: keyof typeof ROLE; title: string; icon: ReactNode; hint: string; items: Item[]; render: (it: Item) => ReactNode }) {
+  if (!items.length) return null;
+  return (
+    <section className="space-y-3" aria-labelledby={`section-${role}`} data-testid={`section-${role}`}>
+      <div className="flex items-center gap-3">
+        <span className={`rounded-xl p-2 ${ROLE[role].badge}`}>{icon}</span>
+        <div>
+          <h2 id={`section-${role}`} className="text-lg font-bold">{title} <span className="text-slate-500">({items.length})</span></h2>
+          <p className="text-sm text-slate-600">{hint}</p>
+        </div>
+      </div>
+      <ul className="space-y-4">{items.map(it => <li key={it.saved.token}>{render(it)}</li>)}</ul>
+    </section>
+  );
+}
+
+function RoleBadge({ role }: { role: keyof typeof ROLE }) {
+  const { badge, label, Icon } = ROLE[role];
+  return <span className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-bold ${badge}`}><Icon className="h-3.5 w-3.5" aria-hidden />{label}</span>;
+}
+
+function AlertsPanel({ tokens, toast }: { tokens: string[]; toast: (m: string) => void }) {
+  const [on, setOn] = useState(alertsWanted);
+  const [busy, setBusy] = useState(false);
+  const support = alertSupport();
+  if (support === 'unsupported') return null;
+  return (
+    <div className="card flex flex-wrap items-center gap-3 p-4" data-testid="alerts-panel">
+      <span className={`rounded-xl p-2 ${on ? 'bg-brand-soft text-brand' : 'bg-slate-100 text-slate-600'}`}>{on ? <BellRing className="h-5 w-5" /> : <Bell className="h-5 w-5" />}</span>
+      <div className="min-w-0 flex-1">
+        <p className="font-bold">{on ? 'Alerts are on for this phone' : 'Get alerts on this phone'}</p>
+        <p className="text-sm text-slate-600">
+          {support === 'ios-install' ? <>On iPhone, tap <b>Share</b> → <b>Add to Home Screen</b>, open FlowRide from your Home Screen, then turn alerts on.</>
+            : support === 'blocked' ? 'Alerts are blocked for this site. Allow notifications in your browser settings to turn them on.'
+            : on ? "We'll tell you when someone asks for a seat or a driver replies. Alerts never show names." : 'Find out when someone asks for a seat or a driver replies, even when FlowRide is closed. Free, and no extra details needed.'}
+        </p>
+      </div>
+      {support === 'ok' && (on
+        ? <Button variant="ghost" busy={busy} onClick={async () => { setBusy(true); await disableAlerts(tokens); setOn(false); setBusy(false); toast('Alerts turned off'); }}><BellOff className="h-4 w-4" />Turn off</Button>
+        : <Button busy={busy} onClick={async () => {
+            setBusy(true);
+            try { await enableAlerts(tokens); setOn(true); toast('Alerts are on'); } catch (e: any) { toast(e.message); } finally { setBusy(false); }
+          }}><BellRing className="h-4 w-4" />Turn on alerts</Button>)}
     </div>
   );
 }
@@ -142,13 +204,15 @@ function OfferCard({ token, view, onChange, toast }: { token: string; view: Offe
   };
   const active = requests.filter(r => r.status !== 'cancelled');
   return (
-    <article className="card space-y-4 p-4" data-testid="offer-card">
-      <div className="flex items-start justify-between gap-3">
-        <Header view={view} />
-        <span className="shrink-0 rounded-full bg-sky-100 px-2.5 py-1 text-xs font-bold text-sky-900">Driving</span>
+    <article className={`card space-y-4 border-l-4 p-4 ${ROLE.driver.border}`} data-testid="offer-card">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <RoleBadge role="driver" />
+        <span className="text-xs font-semibold text-slate-500">{offer.seats_left} of {offer.seats} seats free</span>
       </div>
-      <p className="text-sm text-slate-600">From {offer.area} at {fmt12(offer.depart_time)} · <b>{offer.seats_left} of {offer.seats}</b> seats free</p>
+      <Header view={view} />
+      <p className="text-sm text-slate-600">Leaving from {offer.area} at {fmt12(offer.depart_time)}</p>
       {error && <Alert>{error}</Alert>}
+      <h3 className="flex items-center gap-2 text-sm font-bold text-slate-700"><Users className="h-4 w-4 text-sky-600" />Riders asking for a seat</h3>
       {active.length === 0 && <p className="rounded-xl bg-slate-50 p-3 text-sm text-slate-500">No requests yet. Share the event in your WhatsApp group to find riders.</p>}
       <ul className="space-y-3">
         {active.map(r => (
@@ -158,7 +222,7 @@ function OfferCard({ token, view, onChange, toast }: { token: string; view: Offe
                 <p className="font-semibold">{r.name} <span className="font-normal text-slate-500">· {r.area} · {r.passengers === 1 ? '1 person' : `${r.passengers} people`}</span></p>
                 {r.message && <p className="text-sm italic text-slate-600">“{r.message}”</p>}
               </div>
-              <StatusPill status={r.status} />
+              <StatusPill status={r.status} viewer="driver" />
             </div>
             {r.status === 'pending' && (
               <div className="flex gap-2">
@@ -184,12 +248,16 @@ function RequestCard({ token, view, onChange, toast }: { token: string; view: Re
   const { request, driver } = view;
   const [busy, setBusy] = useState(false);
   return (
-    <article className="card space-y-4 p-4" data-testid="request-card">
-      <div className="flex items-start justify-between gap-3">
-        <Header view={view} />
+    <article className={`card space-y-4 border-l-4 p-4 ${ROLE.rider.border}`} data-testid="request-card">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <RoleBadge role="rider" />
         <StatusPill status={request.status} />
       </div>
-      <p className="text-sm text-slate-600">Lift with <b>{driver.name}</b> from {driver.area}, leaving {fmt12(driver.depart_time)} · {request.passengers === 1 ? 'just you' : `${request.passengers} people`}</p>
+      <Header view={view} />
+      <div className="flex items-start gap-2 text-sm text-slate-600">
+        <Car className="mt-0.5 h-4 w-4 shrink-0 text-violet-600" aria-hidden />
+        <p><span className="font-semibold text-slate-700">Your driver:</span> <b>{driver.name}</b>, leaving {driver.area} at {fmt12(driver.depart_time)} · {request.passengers === 1 ? 'just you' : `${request.passengers} people`}</p>
+      </div>
       {request.status === 'pending' && <p className="rounded-xl bg-amber-50 p-3 text-sm text-amber-900">Waiting for {driver.name} to reply. Their number will appear here once they accept.</p>}
       {request.status === 'declined' && <p className="rounded-xl bg-slate-50 p-3 text-sm text-slate-600">{driver.name} can't take you this time. <a {...linkProps(`/e/${view.event.id}`)} className="font-semibold text-brand">See other lifts →</a></p>}
       {request.status === 'accepted' && driver.contact && (

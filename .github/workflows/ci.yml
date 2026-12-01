@@ -127,6 +127,7 @@ jobs:
           [ -n "$id" ] || { echo "::error::Could not find or create the D1 database"; exit 1; }
           sed -i "s/00000000-0000-0000-0000-000000000000/$id/" wrangler.jsonc
           echo "Database: $id"
+          npx wrangler d1 info flowride 2>/dev/null | grep -viE "proxy|telemetry" || true   # shows region/jurisdiction
       - name: Apply database migrations
         if: steps.check.outputs.ready == 'true'
         run: npx wrangler d1 migrations apply DB --remote

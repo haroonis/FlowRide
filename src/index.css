@@ -16,7 +16,10 @@
   input, select, textarea { font-size: 16px; } /* stops iOS zooming into fields */
 }
 
-.card { @apply bg-white border border-slate-200 rounded-2xl; }
-.field { @apply w-full rounded-xl border border-slate-300 bg-white px-3.5 py-3 outline-none transition focus:border-brand focus:ring-2 focus:ring-brand/20; }
+/* In the components layer so utility classes (e.g. a coloured left border) can override them. */
+@layer components {
+  .card { @apply bg-white border border-slate-200 rounded-2xl; }
+  .field { @apply w-full rounded-xl border border-slate-300 bg-white px-3.5 py-3 outline-none transition focus:border-brand focus:ring-2 focus:ring-brand/20; }
+}
 .safe-top { padding-top: env(safe-area-inset-top); }
 .safe-bottom { padding-bottom: env(safe-area-inset-bottom); }

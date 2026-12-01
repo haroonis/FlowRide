@@ -10,14 +10,16 @@ export interface OfferView {
   kind: 'offer'; event: EventSummary;
   offer: { id: string; name: string; area: string; depart_time: string; seats: number; seats_left: number; notes: string; phone: string; whatsapp: boolean; created_at: string };
   requests: { id: string; name: string; area: string; passengers: number; message: string; status: Status; created_at: string; contact?: Contact }[];
+  alerts: number;
 }
 export interface RequestView {
   kind: 'request'; event: EventSummary;
   request: { id: string; name: string; area: string; passengers: number; message: string; status: Status; phone: string; whatsapp: boolean; created_at: string };
   driver: { name: string; area: string; depart_time: string; notes: string; seats_left: number; contact?: Contact };
+  alerts: number;
 }
 export type MeView = OfferView | RequestView;
-export interface SiteConfig { controllerName: string; privacyEmail: string; retentionDays: number; publicUrl: string; hosting: string | null }
+export interface SiteConfig { controllerName: string; privacyEmail: string; retentionDays: number; publicUrl: string; hosting: string | null; pushKey: string | null }
 
 export class ApiError extends Error { constructor(public status: number, message: string) { super(message); } }
 
@@ -58,6 +60,8 @@ export const api = {
   cancel: (token: string) => call<RequestView>('POST', '/api/me/cancel', {}, token),
   erase: (token: string) => call<{ deleted: true }>('DELETE', '/api/me', undefined, token),
   exportData: (token: string) => call<object>('GET', '/api/me/export', undefined, token),
+  addAlert: (token: string, endpoint: string) => call<{ alerts: boolean }>('POST', '/api/me/push', { endpoint }, token),
+  removeAlerts: (token: string) => call<{ alerts: boolean }>('DELETE', '/api/me/push', undefined, token),
   admin: {
     events: (t: string) => call<(EventSummary & { drivers: number; requests: number; purged_at: string | null })[]>('GET', '/api/admin/events', undefined, t),
     event: (t: string, id: string) => call<any>('GET', `/api/admin/events/${id}`, undefined, t),

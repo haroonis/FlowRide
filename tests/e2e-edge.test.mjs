@@ -174,6 +174,64 @@ describe('Browser edge cases', { skip }, () => {
     await p.context().close();
   });
 
+  test('My rides: driving and passenger bookings are in separate, clearly labelled sections', async () => {
+    const mine = (await s.api('POST', `/api/events/${ev.id}/offers`, driver({ phone: phone() }))).json;
+    const other = (await s.api('POST', `/api/events/${ev.id}/offers`, driver({ name: 'Other Driver', phone: phone() }))).json;
+    const asRider = (await s.api('POST', `/api/offers/${other.id}/requests`, rider({ phone: phone() }))).json;
+    await s.api('POST', `/api/offers/${mine.id}/requests`, rider({ name: 'Needs Reply', phone: phone() }));
+    const p = await page();
+    await p.addInitScript(([a, b]) => localStorage.setItem('flowride:bookings', JSON.stringify([
+      { token: a, kind: 'offer', eventId: 'x', title: 'x', startsAt: '' }, { token: b, kind: 'request', eventId: 'x', title: 'x', startsAt: '' }])), [mine.token, asRider.token]);
+    await p.goto(s.base + '/me');
+    const drv = p.getByTestId('section-driver'), pas = p.getByTestId('section-rider');
+    await drv.getByRole('heading', { name: /You're driving/ }).waitFor();
+    await pas.getByRole('heading', { name: /Your lifts as a passenger/ }).waitFor();
+    assert.equal(await drv.getByTestId('offer-card').count(), 1);
+    assert.equal(await pas.getByTestId('request-card').count(), 1);
+    await drv.getByText('Needs your reply').waitFor();          // driver's wording
+    await pas.getByText('Waiting for driver').waitFor();        // passenger's wording
+    await pas.getByText("You're a passenger").waitFor();
+    const border = await drv.getByTestId('offer-card').evaluate(el => getComputedStyle(el).borderLeftColor);
+    assert.notEqual(border, await pas.getByTestId('request-card').evaluate(el => getComputedStyle(el).borderLeftColor), 'cards should have different colours');
+    await p.context().close();
+  });
+
+  test('Turn on alerts: asks permission, subscribes with the server key, registers every booking', async () => {
+    const o = (await s.api('POST', `/api/events/${ev.id}/offers`, driver({ phone: phone() }))).json;
+    const p = await page();
+    await p.addInitScript(() => {
+      // Stand-in for the browser's push service, which isn't available in automated tests.
+      Object.defineProperty(Notification, 'permission', { configurable: true, get: () => window.__perm || 'default' });
+      Notification.requestPermission = async () => (window.__perm = 'granted');
+      PushManager.prototype.getSubscription = async () => window.__sub || null;
+      PushManager.prototype.subscribe = async opts => {
+        window.__keyLen = new Uint8Array(opts.applicationServerKey).length;
+        return (window.__sub = { endpoint: 'https://fcm.googleapis.com/fcm/send/e2e-device', unsubscribe: async () => true });
+      };
+    });
+    await p.goto(`${s.base}/m/${o.token}`);
+    await p.getByTestId('alerts-panel').getByText('Get alerts on this phone').waitFor();
+    await p.getByRole('button', { name: 'Turn on alerts' }).click();
+    await p.getByText('Alerts are on for this phone').waitFor();
+    assert.equal(await p.evaluate(() => window.__keyLen), 65);
+    assert.equal((await s.api('GET', '/api/me', undefined, o.token)).json.alerts, 1);
+    await p.getByRole('button', { name: 'Turn off' }).click();
+    await p.getByText('Get alerts on this phone').waitFor();
+    assert.equal((await s.api('GET', '/api/me', undefined, o.token)).json.alerts, 0);
+    await p.context().close();
+  });
+
+  test('a lift that disappears is explained, not silently dropped', async () => {
+    const o = (await s.api('POST', `/api/events/${ev.id}/offers`, driver({ phone: phone() }))).json;
+    const r = (await s.api('POST', `/api/offers/${o.id}/requests`, rider({ phone: phone() }))).json;
+    await s.api('DELETE', '/api/me', undefined, o.token); // the driver withdraws
+    const p = await page();
+    await p.addInitScript(t => localStorage.setItem('flowride:bookings', JSON.stringify([{ token: t, kind: 'request', eventId: 'x', title: 'x', startsAt: '' }])), r.token);
+    await p.goto(s.base + '/me');
+    await p.getByText(/cancelled or has ended/).waitFor();
+    await p.context().close();
+  });
+
   test('keyboard users: Escape closes the form and focus is visible', async () => {
     const p = await page({ isMobile: false, hasTouch: false, viewport: { width: 1200, height: 900 } });
     await p.goto(`${s.base}/e/${ev.id}`);

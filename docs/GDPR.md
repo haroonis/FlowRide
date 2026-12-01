@@ -34,6 +34,13 @@ On the default Cloudflare hosting, the D1 database uses the **EU jurisdiction**,
 - Users can untick "message me on WhatsApp" to offer calls only.
 - If a driver declines or a rider cancels, numbers are hidden again.
 
+## 4a. Alerts (push notifications)
+- Off until the person taps **Turn on alerts** and accepts the browser's own permission prompt (consent). They can be turned off at any time, and they're deleted with the entry.
+- The browser's push address is stored encrypted, like phone numbers.
+- **Pushes carry no content.** The phone shows a generic "You have an update on your lift" and the app fetches details over HTTPS. So no names or details go through Google, Apple, Mozilla or Microsoft push servers, or appear on a locked screen.
+- Only genuine push-service addresses are accepted.
+- WhatsApp alerts weren't used. Meta charges per business-initiated message and would need riders' numbers shared with Meta. Email needs a sending domain; it can be added later.
+
 ## 5. Retention
 - `purgeExpired()` runs every hour (a Cloudflare scheduled job, or a timer on Node). It deletes every offer and request for events that started more than `RETENTION_DAYS` days ago (default 7). The event itself stays, with no personal data (`purged_at` is set).
 - Users can delete their own entry immediately. A driver deleting a lift also deletes the requests made to it.
