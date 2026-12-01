@@ -13,3 +13,5 @@ mobile/android/.gradle/
 mobile/ios/App/build/
 mobile/ios/App/Pods/
 release/
+.wrangler/
+.dev.vars

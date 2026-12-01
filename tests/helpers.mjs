@@ -1,5 +1,6 @@
-import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { spawn, execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, readdirSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,11 +20,63 @@ export function loadPlaywright() {
 
 let nextPort = 3400 + Math.floor(Math.random() * 500);
 
+/** 'node' (default) or 'worker' (Cloudflare Workers via `wrangler dev`, with a local D1 database). */
+export const TARGET = process.env.FLOWRIDE_TARGET === 'worker' ? 'worker' : 'node';
+export const onlyNode = TARGET === 'worker' ? 'Node-only behaviour' : false;
+
 /** Start the real server on a free port with a throwaway database. */
 export async function startServer(env = {}) {
+  return TARGET === 'worker' ? startWorker(env) : startNode(env);
+}
+
+async function startWorker(env) {
+  const dir = mkdtempSync(path.join(tmpdir(), 'flowride-w-'));
+  const port = nextPort++;
+  const wrangler = path.join(ROOT, 'node_modules', '.bin', 'wrangler');
+  const quiet = { cwd: ROOT, stdio: 'ignore', env: { ...process.env, WRANGLER_SEND_METRICS: 'false' } };
+  execFileSync(wrangler, ['d1', 'migrations', 'apply', 'DB', '--local', '--persist-to', dir], quiet);
+  const vars = { DATA_KEY: randomBytes(32).toString('base64'), ADMIN_TOKEN: ADMIN, ...env };
+  const args = ['dev', '--local', '--port', String(port), '--ip', '127.0.0.1', '--persist-to', dir, '--show-interactive-dev-session=false', '--log-level', 'log'];
+  for (const [k, v] of Object.entries(vars)) args.push('--var', `${k}:${v}`);
+  const proc = spawn(wrangler, args, { cwd: ROOT, detached: true, stdio: ['ignore', 'pipe', 'pipe'], env: quiet.env });
+  let out = '';
+  proc.stdout.on('data', d => (out += d)); proc.stderr.on('data', d => (out += d));
+  const base = `http://127.0.0.1:${port}`;
+  for (let i = 0; i < 300; i++) {
+    if (proc.exitCode !== null) throw new Error('wrangler exited:\n' + out);
+    try { if ((await fetch(base + '/api/config')).ok) break; } catch {}
+    await new Promise(r => setTimeout(r, 200));
+  }
+  const d1Dir = path.join(dir, 'v3', 'd1', 'miniflare-D1DatabaseObject');
+  const dbPath = path.join(d1Dir, readdirSync(d1Dir).find(f => f.endsWith('.sqlite') && f !== 'metadata.sqlite'));
+  return {
+    base, api: apiFor(base), output: () => out, dbPath,
+    alive: () => proc.exitCode === null,
+    db: () => new Database(dbPath),
+    async stop() {
+      try { process.kill(-proc.pid, 'SIGTERM'); } catch {}
+      await new Promise(r => (proc.exitCode !== null ? r() : proc.on('exit', r)));
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+function apiFor(base) {
+  return async (method, url, body, token) => {
+    const headers = {};
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const res = await fetch(base + url, { method, headers, body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body) });
+    const text = await res.text();
+    let json; try { json = JSON.parse(text); } catch {}
+    return { status: res.status, json, text, headers: res.headers };
+  };
+}
+
+async function startNode(env) {
   const dir = mkdtempSync(path.join(tmpdir(), 'flowride-'));
   const port = nextPort++;
-  const proc = spawn(path.join(ROOT, 'node_modules', '.bin', 'tsx'), [path.join(ROOT, 'server', 'index.ts')], {
+  const proc = spawn(path.join(ROOT, 'node_modules', '.bin', 'tsx'), [path.join(ROOT, 'server', 'node.ts')], {
     env: { ...process.env, NODE_ENV: 'production', PORT: String(port), HOST: '127.0.0.1', DB_PATH: path.join(dir, 'test.db'), ADMIN_TOKEN: ADMIN, ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });

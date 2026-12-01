@@ -31,7 +31,7 @@ export default function Privacy() {
         <li><b>The driver you ask:</b> your name, area, group size and message. They see your number only after they accept.</li>
         <li><b>Riders a driver accepts:</b> the driver's full name and number.</li>
         <li><b>Event organisers:</b> names, areas and booking status, to help with moderation. They can't see phone numbers.</li>
-        <li><b>Our hosting provider</b> stores the data on our behalf.</li>
+        <li><b>Our hosting provider</b>{c?.hosting ? <>, {c.hosting},</> : ''} stores the data on our behalf under a data processing agreement. It can't use your data for anything else.</li>
       </ul>
       <p>Pressing a WhatsApp button opens WhatsApp on your phone. FlowRide doesn't send anything to WhatsApp (Meta) itself. Once you message someone there, WhatsApp's own privacy policy applies.</p>
 

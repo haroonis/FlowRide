@@ -23,7 +23,7 @@ We collect the minimum: first name, rough area (not addresses), and a phone numb
 
 ```bash
 npm install
-npm run dev                 # http://localhost:3000 with live reload
+npm run dev                 # http://localhost:3000 with live reload (API on :3001)
 ADMIN_TOKEN=secret npm run dev   # enables /organisers
 ```
 
@@ -38,21 +38,17 @@ See `.env.example` for all settings.
 
 ## Deploy
 
-FlowRide needs a small always-on Node server (SQLite database file). **Netlify static hosting is not enough**, because there would be nowhere to store lifts.
+**Recommended: Cloudflare (free).** Workers + D1, with the database kept in the EU. Pushes to `main` deploy automatically after the tests pass. Setup takes about 5 minutes: [docs/CLOUDFLARE.md](docs/CLOUDFLARE.md).
 
-**Recommended: Oracle Cloud Always Free.** Pushes to `main` deploy automatically via GitHub Actions. Setup steps and capacity numbers: [docs/ORACLE.md](docs/ORACLE.md).
-
-Other options:
-
-- **Docker** on any VM (e.g. your Oracle Cloud instance): `docker build -t flowride . && docker run -d -p 3000:3000 -v flowride-data:/data --env-file .env flowride`. Put Caddy or nginx in front for HTTPS.
-- **Fly.io / Render / Railway:** use the Dockerfile and mount a persistent volume at `/data`.
-
-HTTPS is required in production. It's needed for the PWA install, and phone numbers must never travel unencrypted.
+The same code also runs as a normal Node server, with SQLite in a single file:
+- **Docker** on any machine: `docker build -t flowride . && docker run -d -p 3000:3000 -v flowride-data:/data --env-file .env flowride`, with Caddy or nginx in front for HTTPS.
+- **Oracle Cloud Always Free VM** with automatic deploys: [docs/ORACLE.md](docs/ORACLE.md). It's switched off by default; enable it with the repository variable `DEPLOY_ORACLE=true`. The 1 GB Micro VM struggles with Oracle Linux's package manager, so Cloudflare is the easier choice.
 
 ## Tests
 
 ```bash
-npm run build && npm test   # 142 tests
+npm run build && npm test                         # 145 tests against the Node host
+FLOWRIDE_TARGET=worker npm test                   # the same tests against Cloudflare Workers (local D1)
 ```
 
 | File | Covers |
@@ -71,7 +67,10 @@ CI (`.github/workflows/ci.yml`) runs the tests and builds the Android APK and iO
 ## Project layout
 
 ```
-server/   Express API + SQLite (app.ts = routes & rules, db.ts = schema & auto-purge, phone.ts)
+server/core/  The API and all its rules (Hono): runs on Cloudflare and on Node
+server/node.ts  Node host (SQLite file, serves the website)
+worker/   Cloudflare Workers host (D1 database, scheduled privacy purge)
+migrations/  Database schema, shared by D1 and SQLite
 src/      React website (pages/, ui.tsx, native.ts = extra touches inside the mobile app)
 public/   PWA manifest, service worker, icons, offline page
 mobile/   Capacitor iOS + Android app that loads the website

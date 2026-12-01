@@ -1,0 +1,33 @@
+// Cloudflare Workers config for FlowRide (free plan).
+// Secrets (set by CI, never stored here): DATA_KEY, ADMIN_TOKEN, CONTROLLER_NAME, PRIVACY_EMAIL.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "flowride",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-10-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    // Missing files get a real 404 (a missing script must never be answered with the app page).
+    "not_found_handling": "none",
+    // API calls, plus the app's own page addresses (served the app shell by the Worker).
+    "run_worker_first": ["/api/*", "/.well-known/*", "/e/*", "/m/*", "/me", "/privacy", "/organisers"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "flowride",
+      // Filled in by the deploy workflow. The database is created in the EU jurisdiction.
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "triggers": { "crons": ["17 * * * *"] },
+  "vars": {
+    "RETENTION_DAYS": "7",
+    "SEED_DEMO": "1",
+    "HOSTING_PROVIDER": "Cloudflare, Inc. (the database is stored and processed in the EU)"
+  }
+}

@@ -25,6 +25,9 @@ Not collected: email, home address, GPS, date of birth, payment details, IP logs
 
 If FlowRide is run by a religious not-for-profit only for its members, Art. 9(2)(d) may also apply. Consent is still the cleaner basis for an open community tool.
 
+## 3a. Hosting and international transfers
+On the default Cloudflare hosting, the D1 database uses the **EU jurisdiction**, so data is stored and processed in EU data centres. The UK recognises EU data protection as adequate. Cloudflare acts as a processor under its Data Processing Addendum, and the privacy notice names it. Phone numbers are encrypted with your own key before storage, so Cloudflare holds only ciphertext.
+
 ## 4. Phone numbers and WhatsApp, without an app
 - Numbers are stored server-side but returned by the API **only** to (a) the owner and (b) the counter-party after `status = accepted`. The organiser dashboard never returns them. Tests check this (`tests/api.test.mjs`).
 - Contact uses standard links: `https://wa.me/<number>?text=…` opens WhatsApp (or WhatsApp Web), and `tel:` opens the dialler. FlowRide makes **no** server-side calls to WhatsApp/Meta and doesn't use the WhatsApp Business API, so no data is shared with Meta by FlowRide itself. Once users chat on WhatsApp, Meta's terms apply, and the privacy notice says so.
@@ -32,7 +35,7 @@ If FlowRide is run by a religious not-for-profit only for its members, Art. 9(2)
 - If a driver declines or a rider cancels, numbers are hidden again.
 
 ## 5. Retention
-- `purgeExpired()` runs at start-up and every hour. It deletes every offer and request for events that started more than `RETENTION_DAYS` days ago (default 7). The event itself stays, with no personal data (`purged_at` is set).
+- `purgeExpired()` runs every hour (a Cloudflare scheduled job, or a timer on Node). It deletes every offer and request for events that started more than `RETENTION_DAYS` days ago (default 7). The event itself stays, with no personal data (`purged_at` is set).
 - Users can delete their own entry immediately. A driver deleting a lift also deletes the requests made to it.
 - Back-ups: if you back up the SQLite file, keep back-ups no longer than the retention period, or document why.
 

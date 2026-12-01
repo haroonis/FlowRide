@@ -9,4 +9,4 @@ RUN mkdir -p /data && chown node:node /data
 VOLUME /data
 EXPOSE 3000
 USER node
-CMD ["node", "--import", "tsx", "server/index.ts"]
+CMD ["node", "--import", "tsx", "server/node.ts"]

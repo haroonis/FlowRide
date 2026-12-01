@@ -17,10 +17,16 @@ jobs:
       - name: Dependency vulnerability audit
         run: npm audit --omit=dev --audit-level=high && (cd mobile && npm audit --omit=dev --audit-level=high)
       - run: npm run lint
+      - name: Type-check the Cloudflare Worker
+        run: npx tsc --noEmit -p worker/tsconfig.json
       - run: npm run build
       - name: Install Playwright for browser tests
         run: npm i --no-save playwright@1.63.0 && npx playwright install --with-deps chromium
-      - run: npm test
+      - name: Tests – Node host
+        run: npm test
+      - name: Tests – Cloudflare Workers host (local D1)
+        run: FLOWRIDE_TARGET=worker npm test
+        env: { WRANGLER_SEND_METRICS: 'false' }
 
   android:
     name: Android app – debug APK
@@ -79,10 +85,84 @@ jobs:
           name: flowride-ios-simulator
           path: FlowRide-simulator.zip
 
-  deploy:
-    name: Deploy to Oracle Cloud
+  deploy-cloudflare:
+    name: Deploy to Cloudflare (free)
     needs: web
     if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/claude/repo-comparison-testing-jrdgtb')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency: { group: deploy-cloudflare, cancel-in-progress: false }
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      WRANGLER_SEND_METRICS: 'false'
+    steps:
+      - name: Check Cloudflare secrets
+        id: check
+        env:
+          HAS_DATA_KEY: ${{ secrets.DATA_KEY != '' }}
+        run: |
+          if [ -n "$CLOUDFLARE_API_TOKEN" ] && [ -n "$CLOUDFLARE_ACCOUNT_ID" ] && [ "$HAS_DATA_KEY" = true ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Skipping Cloudflare deploy: add CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID and DATA_KEY secrets (see docs/CLOUDFLARE.md)."
+          fi
+      - uses: actions/checkout@v4
+        if: steps.check.outputs.ready == 'true'
+      - uses: actions/setup-node@v4
+        if: steps.check.outputs.ready == 'true'
+        with: { node-version: 22, cache: npm }
+      - name: Build
+        if: steps.check.outputs.ready == 'true'
+        run: npm ci && npm run build
+      - name: Find or create the database (EU jurisdiction)
+        if: steps.check.outputs.ready == 'true'
+        run: |
+          find_id() { npx wrangler d1 list --json 2>/dev/null | node -e 'const l=JSON.parse(require("fs").readFileSync(0,"utf8")||"[]");const d=l.find(x=>x.name==="flowride");if(d)console.log(d.uuid)'; }
+          id=$(find_id)
+          if [ -z "$id" ]; then
+            npx wrangler d1 create flowride --jurisdiction eu
+            id=$(find_id)
+          fi
+          [ -n "$id" ] || { echo "::error::Could not find or create the D1 database"; exit 1; }
+          sed -i "s/00000000-0000-0000-0000-000000000000/$id/" wrangler.jsonc
+          echo "Database: $id"
+      - name: Apply database migrations
+        if: steps.check.outputs.ready == 'true'
+        run: npx wrangler d1 migrations apply DB --remote
+      - name: Deploy
+        if: steps.check.outputs.ready == 'true'
+        run: |
+          set -o pipefail
+          npx wrangler deploy 2>&1 | tee deploy.log
+          url=$(grep -oE 'https://[a-z0-9.-]+\.workers\.dev' deploy.log | head -1)
+          echo "SITE=$url" >> "$GITHUB_ENV"
+      - name: Set secrets (piped straight to Cloudflare, never written to disk)
+        if: steps.check.outputs.ready == 'true'
+        env:
+          ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
+          DATA_KEY: ${{ secrets.DATA_KEY }}
+          CONTROLLER_NAME: ${{ secrets.CONTROLLER_NAME }}
+          PRIVACY_EMAIL: ${{ secrets.PRIVACY_EMAIL }}
+          SECURITY_EMAIL: ${{ secrets.SECURITY_EMAIL }}
+        run: |
+          set -o pipefail
+          node -e 'const k=["ADMIN_TOKEN","DATA_KEY","CONTROLLER_NAME","PRIVACY_EMAIL","SECURITY_EMAIL"];const o={};for(const n of k)if(process.env[n])o[n]=process.env[n];process.stdout.write(JSON.stringify(o))' | npx wrangler secret bulk
+      - name: Check the live site
+        if: steps.check.outputs.ready == 'true'
+        run: |
+          [ -n "$SITE" ] || { echo "::warning::Deployed, but couldn't read the site address from Wrangler's output."; exit 0; }
+          for i in 1 2 3 4 5 6; do
+            if curl -fsS "$SITE/api/events" >/dev/null; then echo "### Live at $SITE" >> "$GITHUB_STEP_SUMMARY"; echo "Live at $SITE"; exit 0; fi
+            sleep 10
+          done
+          echo "::error::$SITE is not answering"; exit 1
+
+  deploy:
+    name: Deploy to Oracle Cloud (optional)
+    needs: web
+    # Off unless the repository variable DEPLOY_ORACLE is set to 'true'. Cloudflare is the default host.
+    if: vars.DEPLOY_ORACLE == 'true' && github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/claude/repo-comparison-testing-jrdgtb')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     concurrency: { group: deploy-oracle, cancel-in-progress: false }

@@ -3,7 +3,7 @@
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { startServer, driver, rider, ADMIN } from './helpers.mjs';
-import { normalisePhone } from '../server/phone.ts';
+import { normalisePhone } from '../server/core/phone.ts';
 import { fmtTime, fmtDate, fmt12, prettyPhone, waLink, waShare } from '../src/format.ts';
 
 let s, ev;

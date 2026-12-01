@@ -9,15 +9,16 @@ const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
 rmSync('release', { recursive: true, force: true });
 mkdirSync('release');
 await build({
-  entryPoints: ['server/index.ts'],
+  entryPoints: ['server/node.ts'],
   outfile: 'release/server.mjs',
   bundle: true, platform: 'node', format: 'esm', target: 'node22', minify: true,
-  external: ['better-sqlite3', 'vite'],
+  external: ['better-sqlite3'],
   banner: { js: "import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);" },
   logLevel: 'warning',
 });
 cpSync('dist', 'release/dist', { recursive: true });
 cpSync('deploy', 'release/deploy', { recursive: true });
+cpSync('migrations', 'release/migrations', { recursive: true });
 writeFileSync('release/package.json', JSON.stringify({
   name: 'flowride-release', private: true, type: 'module', version: pkg.version,
   engines: { node: '>=22' },

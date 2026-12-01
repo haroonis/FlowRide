@@ -12,9 +12,9 @@ How FlowRide follows UK security good practice, and what the tests check. Refere
 | Area | Control | Test |
 |---|---|---|
 | Encryption in transit | HTTPS required; `Strict-Transport-Security` for 1 year | `security.test.mjs` › headers |
-| Encryption at rest (Art. 32) | Phone numbers encrypted with AES-256-GCM. A separate HMAC fingerprint is used for duplicate checks. The key is stored outside the database (`DATA_KEY`, or a 0600 key file) | › Encryption at rest |
+| Encryption at rest (Art. 32) | Phone numbers encrypted with AES-256-GCM (Web Crypto) before storage. A separate HMAC fingerprint is used for duplicate checks. The key is stored outside the database (`DATA_KEY` secret, or a 0600 key file on Node) | › Encryption at rest |
 | Private links | 192-bit random tokens, stored only as SHA-256 hashes, removed from the address bar after opening; `Referrer-Policy: no-referrer` | › No data leaks |
-| Brute force | Organiser login locks after 10 bad passwords per IP for 15 min; private-link guessing locks after 30 misses; sign-ups limited to 30 per IP per 10 min; `X-Forwarded-For` is ignored unless `TRUST_PROXY` is set | › Brute-force protection |
+| Brute force | Organiser login locks after 10 bad passwords per IP for 15 min; private-link guessing locks after 30 misses; sign-ups limited to 30 per IP per 10 min. Counters are kept in the database, keyed by a hash of the IP (raw IPs are never stored). On Cloudflare the IP comes from `CF-Connecting-IP`; on Node, `X-Forwarded-For` is ignored unless `TRUST_PROXY` is set | › Brute-force protection |
 | Organiser password | Must be at least 16 characters, otherwise the dashboard is disabled; compared in constant time; organiser actions written to an audit log (ids only) | › weak password |
 | XSS | React escapes all output; strict CSP (`script-src 'self'`, no inline or eval scripts); `nosniff` | `e2e-edge` › script injection |
 | Clickjacking | `X-Frame-Options: DENY`, CSP `frame-ancestors 'none'` | › headers |
@@ -45,5 +45,6 @@ How FlowRide follows UK security good practice, and what the tests check. Refere
 
 ## Run the tests
 ```bash
-npm run build && npm test     # 142 tests: API, security, edge cases, browser, accessibility
+npm run build && npm test           # Node host
+FLOWRIDE_TARGET=worker npm test     # Cloudflare Workers host (local D1): the same tests
 ```

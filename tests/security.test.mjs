@@ -3,8 +3,8 @@
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { statSync } from 'node:fs';
-import { startServer, driver, rider, ADMIN } from './helpers.mjs';
-import { createVault } from '../server/crypto.ts';
+import { startServer, driver, rider, ADMIN, onlyNode } from './helpers.mjs';
+import { createVault } from '../server/core/crypto.ts';
 import crypto from 'node:crypto';
 
 let s, ev;
@@ -97,17 +97,17 @@ describe('Encryption at rest (UK GDPR Art. 32)', () => {
     assert.match(ra.phone_hmac, /^[0-9a-f]{64}$/);
   });
 
-  test('ciphertext is tamper-evident and useless with the wrong key', () => {
-    const v = createVault(crypto.randomBytes(32));
-    const c = v.encrypt('447700900123');
-    assert.equal(v.decrypt(c), '447700900123');
+  test('ciphertext is tamper-evident and useless with the wrong key', async () => {
+    const v = await createVault(crypto.randomBytes(32));
+    const c = await v.encrypt('447700900123');
+    assert.equal(await v.decrypt(c), '447700900123');
     const flipped = c.slice(0, -2) + (c.at(-2) === 'A' ? 'B' : 'A') + c.at(-1);
-    assert.throws(() => v.decrypt(flipped));
-    assert.throws(() => createVault(crypto.randomBytes(32)).decrypt(c));
-    assert.throws(() => createVault(crypto.randomBytes(16)), /32 bytes/);
+    await assert.rejects(v.decrypt(flipped));
+    await assert.rejects((await createVault(crypto.randomBytes(32))).decrypt(c));
+    await assert.rejects(createVault(crypto.randomBytes(16)), /32 bytes/);
   });
 
-  test('auto-generated key file is readable by the owner only', async () => {
+  test('auto-generated key file is readable by the owner only', { skip: onlyNode }, async () => {
     const t = await startServer();
     const mode = statSync(t.dbPath + '.key').mode & 0o777;
     await t.stop();

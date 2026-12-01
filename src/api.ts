@@ -17,7 +17,7 @@ export interface RequestView {
   driver: { name: string; area: string; depart_time: string; notes: string; seats_left: number; contact?: Contact };
 }
 export type MeView = OfferView | RequestView;
-export interface SiteConfig { controllerName: string; privacyEmail: string; retentionDays: number; publicUrl: string }
+export interface SiteConfig { controllerName: string; privacyEmail: string; retentionDays: number; publicUrl: string; hosting: string | null }
 
 export class ApiError extends Error { constructor(public status: number, message: string) { super(message); } }
 
