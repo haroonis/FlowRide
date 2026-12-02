@@ -1,12 +1,12 @@
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { startServer, driver, rider, ADMIN } from './helpers.mjs';
+import { startServer, driver, rider, ADMIN, postOffer } from './helpers.mjs';
 
 let s, ev;
 before(async () => { s = await startServer({ RATE_LIMIT: '1000' }); ev = (await s.api('GET', '/api/events')).json[0]; });
 after(() => s?.stop());
 
-async function offer(o) { const r = await s.api('POST', `/api/events/${ev.id}/offers`, driver(o)); assert.equal(r.status, 201, r.text); return r.json; }
+async function offer(o) { const r = await postOffer(s, ev.id, driver(o)); assert.equal(r.status, 201, r.text); return r.json; }
 async function request(offerId, o) { return s.api('POST', `/api/offers/${offerId}/requests`, rider(o)); }
 
 describe('browsing', () => {
@@ -98,8 +98,8 @@ describe('full lift flow with privacy-safe contact sharing', () => {
 
 describe('validation', () => {
   const cases = [
-    ['missing consent', { consent: false }, /agree/],
-    ['not 18+', { adult: false }, /18/],
+    ['missing consent (at sign-up)', { consent: false }, /agree/],
+    ['not 18+ (at sign-up)', { adult: false }, /18/],
     ['blank name', { name: '   ' }, /Name/],
     ['bad phone', { phone: '12345' }, /mobile/],
     ['bad time', { depart_time: '25:00' }, /Departure/],
@@ -108,12 +108,12 @@ describe('validation', () => {
     ['huge name', { name: 'x'.repeat(41) }, /40/],
   ];
   for (const [label, patch, msg] of cases) test(`offer rejected: ${label}`, async () => {
-    const r = await s.api('POST', `/api/events/${ev.id}/offers`, driver(patch));
+    const r = await postOffer(s, ev.id, driver(patch));
     assert.equal(r.status, 400, r.text);
     assert.match(r.json.error, msg);
   });
   test('malformed JSON gives 400, not a crash', async () => {
-    const r = await s.api('POST', `/api/events/${ev.id}/offers`, '{not json');
+    const r = await postOffer(s, ev.id, '{not json');
     assert.equal(r.status, 400);
     assert.ok(s.alive());
   });
@@ -123,7 +123,7 @@ describe('validation', () => {
   });
   test('cannot offer for an event that has started', async () => {
     const e = (await s.api('POST', '/api/admin/events', { title: 'Past', venue: 'X', starts_at: new Date(Date.now() - 60_000).toISOString() }, ADMIN)).json;
-    assert.equal((await s.api('POST', `/api/events/${e.id}/offers`, driver())).status, 409);
+    assert.equal((await postOffer(s, e.id, driver())).status, 409);
   });
 });
 
@@ -136,7 +136,7 @@ describe('organisers', () => {
   test('organiser can create an event and see entries without phone numbers', async () => {
     const e = (await s.api('POST', '/api/admin/events', { title: 'Eid prayer', venue: 'Platt Fields', starts_at: new Date(Date.now() + 86400_000).toISOString() }, ADMIN));
     assert.equal(e.status, 201);
-    const o = (await s.api('POST', `/api/events/${e.json.id}/offers`, driver())).json;
+    const o = (await postOffer(s, e.json.id, driver())).json;
     await s.api('POST', `/api/offers/${o.id}/requests`, rider());
     const v = await s.api('GET', `/api/admin/events/${e.json.id}`, undefined, ADMIN);
     assert.equal(v.json.offers[0].requests.length, 1);
@@ -147,7 +147,7 @@ describe('organisers', () => {
 describe('automatic deletion after the event', () => {
   test('purge erases offers and requests for events older than the retention period', async () => {
     const e = (await s.api('POST', '/api/admin/events', { title: 'Old', venue: 'X', starts_at: new Date(Date.now() + 3600_000).toISOString() }, ADMIN)).json;
-    const o = (await s.api('POST', `/api/events/${e.id}/offers`, driver())).json;
+    const o = (await postOffer(s, e.id, driver())).json;
     const r = (await s.api('POST', `/api/offers/${o.id}/requests`, rider())).json;
     const db = s.db();
     db.prepare('UPDATE events SET starts_at = ? WHERE id = ?').run(new Date(Date.now() - 8 * 86400_000).toISOString(), e.id);
@@ -161,7 +161,7 @@ describe('automatic deletion after the event', () => {
 
 describe('low data use', () => {
   test('unchanged data is answered with an empty 304, changed data with a fresh 200', async () => {
-    const o = (await s.api('POST', `/api/events/${ev.id}/offers`, driver({ phone: '07700 900999' }))).json;
+    const o = (await postOffer(s, ev.id, driver({ phone: '07700 900999' }))).json;
     const first = await s.api('GET', '/api/me', undefined, o.token);
     const etag = first.headers.get('etag');
     assert.ok(etag);
@@ -173,8 +173,8 @@ describe('low data use', () => {
     assert.equal(changed.status, 200);
   });
   test('one person\'s 304 never reveals another person\'s data (ETag is per response)', async () => {
-    const a = (await s.api('POST', `/api/events/${ev.id}/offers`, driver({ phone: '07700 900997' }))).json;
-    const b = (await s.api('POST', `/api/events/${ev.id}/offers`, driver({ phone: '07700 900996' }))).json;
+    const a = (await postOffer(s, ev.id, driver({ phone: '07700 900997' }))).json;
+    const b = (await postOffer(s, ev.id, driver({ phone: '07700 900996' }))).json;
     const etagA = (await s.api('GET', '/api/me', undefined, a.token)).headers.get('etag');
     const asB = await fetch(s.base + '/api/me', { headers: { Authorization: `Bearer ${b.token}`, 'If-None-Match': etagA } });
     assert.equal(asB.status, 200);
@@ -195,8 +195,9 @@ describe('security headers', () => {
     const t = await startServer({ RATE_LIMIT: '3' });
     const e = (await t.api('GET', '/api/events')).json[0];
     const codes = [];
-    for (let i = 0; i < 5; i++) codes.push((await t.api('POST', `/api/events/${e.id}/offers`, driver({ phone: `0770090010${i}` }))).status);
+    // Creating the account counts as the first of the 3 allowed, then two lifts, then refused.
+    for (let i = 0; i < 5; i++) codes.push((await postOffer(t, e.id, driver())).status);
     await t.stop();
-    assert.deepEqual(codes, [201, 201, 201, 429, 429]);
+    assert.deepEqual(codes, [201, 201, 429, 429, 429]);
   });
 });

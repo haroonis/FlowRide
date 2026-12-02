@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { startServer, loadPlaywright, ROOT, ADMIN, driver, rider } from './helpers.mjs';
+import { startServer, loadPlaywright, ROOT, ADMIN, driver, rider, postOffer, driverSession } from './helpers.mjs';
 
 const pw = loadPlaywright();
 const skip = !pw ? 'playwright not installed' : !existsSync(path.join(ROOT, 'dist/index.html')) ? 'run `npm run build` first' : false;
@@ -32,7 +32,7 @@ const overflow = p => p.evaluate(() => document.documentElement.scrollWidth - in
 
 describe('Browser edge cases', { skip }, () => {
   test('script injection in names and notes is shown as text, never run', async () => {
-    await s.api('POST', `/api/events/${ev.id}/offers`, driver({ name: '<img src=x onerror=window.__xss=1>', notes: '<script>window.__xss=2</script><b>bold</b>', phone: phone() }));
+    await postOffer(s, ev.id, driver({ name: '<img src=x onerror=window.__xss=1>', notes: '<script>window.__xss=2</script><b>bold</b>', phone: phone() }));
     const p = await page();
     await p.goto(`${s.base}/e/${ev.id}`);
     await p.getByText('<script>window.__xss=2</script>', { exact: false }).waitFor();
@@ -43,7 +43,7 @@ describe('Browser edge cases', { skip }, () => {
   });
 
   test('iPhone SE width (320px) with very long names and notes: nothing spills sideways', async () => {
-    await s.api('POST', `/api/events/${ev.id}/offers`, driver({
+    await postOffer(s, ev.id, driver({
       name: 'Wolfeschlegelsteinhausenbergerdorffvoral', area: 'Llanfairpwllgwyngyllgogerychwyrndrobwll',
       notes: 'https://example.org/' + 'a'.repeat(150), phone: phone(),
     }));
@@ -64,44 +64,43 @@ describe('Browser edge cases', { skip }, () => {
   });
 
   test('double-tapping "Offer my seats" creates one lift', async () => {
+    const session = await driverSession(s, { name: 'Double Tapper', phone: phone() });
     const p = await page();
+    await p.addInitScript(t => localStorage.setItem('flowride:session', t), session);
     await p.goto(`${s.base}/e/${ev.id}`);
     await p.getByRole('button', { name: /offer seats/ }).click();
-    await p.locator('input[name=name]').fill('Double Tapper');
     await p.locator('input[name=area]').fill('Levenshulme');
     await p.locator('input[name=depart_time]').fill('12:30');
-    await p.locator('input[name=phone]').fill(phone());
-    await p.locator('input[name=consent]').check(); await p.locator('input[name=adult]').check();
     await p.getByRole('button', { name: 'Offer my seats' }).dblclick();
-    await p.getByText('Your lift is listed!').waitFor();
+    await p.getByText('Your lift is saved.').waitFor();
     const all = (await s.api('GET', `/api/admin/events/${ev.id}`, undefined, ADMIN)).json.offers;
     assert.equal(all.filter(o => o.name === 'Double Tapper').length, 1);
     await p.context().close();
   });
 
-  test('blocked browser storage (private mode): the user still sees their lift and is told to save the link', async () => {
+  test('blocked browser storage (private mode): a rider still sees their request and is told to save the link', async () => {
+    await postOffer(s, ev.id, driver({ phone: phone() }));
     const p = await page();
     await p.addInitScript(() => {
       const boom = () => { throw new DOMException('blocked', 'SecurityError'); };
       Storage.prototype.setItem = boom; Storage.prototype.getItem = boom;
     });
     await p.goto(`${s.base}/e/${ev.id}`);
-    await p.getByRole('button', { name: /offer seats/ }).click();
+    await p.getByRole('button', { name: 'Request seat' }).first().click();
     await p.locator('input[name=name]').fill('Private Mode');
     await p.locator('input[name=area]').fill('Rusholme');
-    await p.locator('input[name=depart_time]').fill('12:20');
     await p.locator('input[name=phone]').fill(phone());
     await p.locator('input[name=consent]').check(); await p.locator('input[name=adult]').check();
-    await p.getByRole('button', { name: 'Offer my seats' }).click();
-    await p.getByText('Your lift is listed!').waitFor();
+    await p.getByRole('button', { name: 'Send request' }).click();
+    await p.getByText('Request sent!').waitFor();
     await p.getByText(/isn't saving data/).waitFor();
-    await p.getByTestId('offer-card').waitFor();
+    await p.getByTestId('request-card').waitFor();
     assert.deepEqual(p.errors, []);
     await p.context().close();
   });
 
   test('stale saved link (entry already erased) is tidied away quietly', async () => {
-    const o = (await s.api('POST', `/api/events/${ev.id}/offers`, driver({ phone: phone() }))).json;
+    const o = (await postOffer(s, ev.id, driver({ phone: phone() }))).json;
     await s.api('DELETE', '/api/me', undefined, o.token);
     const p = await page();
     await p.addInitScript(t => localStorage.setItem('flowride:bookings', JSON.stringify([{ token: t, kind: 'offer', eventId: 'x', title: 'Old', startsAt: '' }])), o.token);
@@ -118,7 +117,7 @@ describe('Browser edge cases', { skip }, () => {
     await p.reload();
     await p.getByText('Upcoming events').waitFor();
     // a real flow while online
-    const o = (await s.api('POST', `/api/events/${ev.id}/offers`, driver({ phone: phone() }))).json;
+    const o = (await postOffer(s, ev.id, driver({ phone: phone() }))).json;
     await p.goto(`${s.base}/m/${o.token}`);
     await p.getByTestId('offer-card').waitFor();
     const cached = await p.evaluate(async () => {
@@ -164,7 +163,7 @@ describe('Browser edge cases', { skip }, () => {
   });
 
   test("a driver waiting on My rides is alerted to their very first request", async () => {
-    const o = (await s.api('POST', `/api/events/${ev.id}/offers`, driver({ phone: phone() }))).json;
+    const o = (await postOffer(s, ev.id, driver({ phone: phone() }))).json;
     const p = await page();
     await p.goto(`${s.base}/m/${o.token}`);
     await p.getByText('No requests yet').waitFor();
@@ -175,8 +174,8 @@ describe('Browser edge cases', { skip }, () => {
   });
 
   test('My rides: driving and passenger bookings are in separate, clearly labelled sections', async () => {
-    const mine = (await s.api('POST', `/api/events/${ev.id}/offers`, driver({ phone: phone() }))).json;
-    const other = (await s.api('POST', `/api/events/${ev.id}/offers`, driver({ name: 'Other Driver', phone: phone() }))).json;
+    const mine = (await postOffer(s, ev.id, driver({ phone: phone() }))).json;
+    const other = (await postOffer(s, ev.id, driver({ name: 'Other Driver', phone: phone() }))).json;
     const asRider = (await s.api('POST', `/api/offers/${other.id}/requests`, rider({ phone: phone() }))).json;
     await s.api('POST', `/api/offers/${mine.id}/requests`, rider({ name: 'Needs Reply', phone: phone() }));
     const p = await page();
@@ -197,7 +196,7 @@ describe('Browser edge cases', { skip }, () => {
   });
 
   test('Turn on alerts: asks permission, subscribes with the server key, registers every booking', async () => {
-    const o = (await s.api('POST', `/api/events/${ev.id}/offers`, driver({ phone: phone() }))).json;
+    const o = (await postOffer(s, ev.id, driver({ phone: phone() }))).json;
     const p = await page();
     await p.addInitScript(() => {
       // Stand-in for the browser's push service, which isn't available in automated tests.
@@ -222,7 +221,7 @@ describe('Browser edge cases', { skip }, () => {
   });
 
   test('a lift that disappears is explained, not silently dropped', async () => {
-    const o = (await s.api('POST', `/api/events/${ev.id}/offers`, driver({ phone: phone() }))).json;
+    const o = (await postOffer(s, ev.id, driver({ phone: phone() }))).json;
     const r = (await s.api('POST', `/api/offers/${o.id}/requests`, rider({ phone: phone() }))).json;
     await s.api('DELETE', '/api/me', undefined, o.token); // the driver withdraws
     const p = await page();
@@ -234,8 +233,9 @@ describe('Browser edge cases', { skip }, () => {
 
   test('keyboard users: Escape closes the form and focus is visible', async () => {
     const p = await page({ isMobile: false, hasTouch: false, viewport: { width: 1200, height: 900 } });
+    await postOffer(s, ev.id, driver({ phone: phone() }));
     await p.goto(`${s.base}/e/${ev.id}`);
-    await p.getByRole('button', { name: /offer seats/ }).click();
+    await p.getByRole('button', { name: 'Request seat' }).first().click();
     await p.getByRole('dialog').waitFor();
     await p.keyboard.press('Escape');
     await p.getByRole('dialog').waitFor({ state: 'detached' });
@@ -251,10 +251,11 @@ describe('Browser edge cases', { skip }, () => {
     ['my rides with a confirmed lift', null, null],
     ['privacy notice', '/privacy', null],
     ['organiser login', '/organisers', null],
+    ['driver sign-up form', '/login?mode=signup', null],
   ]) test(`accessibility (axe, WCAG 2.2 AA): ${label}`, async () => {
     const p = await page({ bypassCSP: true });
     if (label.startsWith('my rides')) {
-      const o = (await s.api('POST', `/api/events/${ev.id}/offers`, driver({ phone: phone() }))).json;
+      const o = (await postOffer(s, ev.id, driver({ phone: phone() }))).json;
       const r = (await s.api('POST', `/api/offers/${o.id}/requests`, rider({ phone: phone() }))).json;
       await s.api('POST', `/api/me/requests/${r.id}/accept`, {}, o.token);
       await p.goto(`${s.base}/m/${o.token}`);

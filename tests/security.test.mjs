@@ -3,7 +3,7 @@
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { statSync } from 'node:fs';
-import { startServer, driver, rider, ADMIN, onlyNode } from './helpers.mjs';
+import { startServer, driver, rider, ADMIN, onlyNode, postOffer, driverSession } from './helpers.mjs';
 import { createVault } from '../server/core/crypto.ts';
 import crypto from 'node:crypto';
 
@@ -17,7 +17,7 @@ before(async () => {
 });
 after(() => s?.stop());
 
-const offer = async o => (await s.api('POST', `/api/events/${ev.id}/offers`, driver(o))).json;
+const offer = async o => (await postOffer(s, ev.id, driver(o))).json;
 
 describe('HTTP security headers (NCSC / OWASP secure headers)', () => {
   for (const path of ['/', '/api/events', '/e/whatever', '/privacy']) test(`headers on ${path}`, async () => {
@@ -38,7 +38,7 @@ describe('HTTP security headers (NCSC / OWASP secure headers)', () => {
 
   test('no cookies are ever set (PECR: nothing needing consent)', async () => {
     for (const p of ['/', '/api/events', '/api/config', `/e/${ev.id}`]) assert.equal((await s.api('GET', p)).headers.get('set-cookie'), null, p);
-    const o = await s.api('POST', `/api/events/${ev.id}/offers`, driver({ phone: '07700 900001' }));
+    const o = await postOffer(s, ev.id, driver({ phone: '07700 900001' }));
     assert.equal(o.headers.get('set-cookie'), null);
   });
 
@@ -59,14 +59,17 @@ describe('Cross-site attacks', () => {
   });
 
   test('CSRF: a plain HTML form post cannot create or delete anything', async () => {
+    // Even with a valid session (worst case), only JSON is accepted.
+    const auth = { Authorization: `Bearer ${await driverSession(s)}` };
     const form = await fetch(`${s.base}/api/events/${ev.id}/offers`, {
-      method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', ...auth },
       body: new URLSearchParams({ name: 'Forged', area: 'x', depart_time: '10:00', seats: '2', phone: '07700900999', consent: 'true', adult: 'true' }),
     });
     assert.equal(form.status, 400);
-    const textPlain = await fetch(`${s.base}/api/events/${ev.id}/offers`, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify(driver()) });
+    const textPlain = await fetch(`${s.base}/api/events/${ev.id}/offers`, { method: 'POST', headers: { 'Content-Type': 'text/plain', ...auth }, body: JSON.stringify(driver()) });
     assert.equal(textPlain.status, 400, 'text/plain JSON must not be parsed');
     assert.equal((await s.api('DELETE', '/api/me')).status, 401, 'deletes need the private link, never an ambient cookie');
+    assert.equal((await s.api('DELETE', '/api/account', { key: 'x' })).status, 401, 'account deletion needs a session, never an ambient cookie');
   });
 
   test('pages refuse to be framed (clickjacking)', async () => {
@@ -87,8 +90,9 @@ describe('Encryption at rest (UK GDPR Art. 32)', () => {
   });
 
   test('same number encrypts differently each time but de-duplicates via keyed hash', async () => {
-    const a = await offer({ phone: '07700 977777' });
-    const b = await offer({ phone: '07700 977777' });
+    // Two different drivers who typed the same number.
+    const a = await offer({ name: 'Driver A', phone: '07700 977777' });
+    const b = await offer({ name: 'Driver B', phone: '07700 977777' });
     const db = s.db();
     const [ra, rb] = [a, b].map(x => db.prepare('SELECT phone, phone_hmac FROM offers WHERE id = ?').get(x.id));
     db.close();
@@ -134,11 +138,12 @@ describe('Brute-force protection', () => {
   });
 
   test('spoofed X-Forwarded-For does not bypass limits when no proxy is trusted', async () => {
-    const t = await startServer({ RATE_LIMIT: '2' });
+    const t = await startServer({ RATE_LIMIT: '3' });
     const e = (await t.api('GET', '/api/events')).json[0];
+    const session = await driverSession(t); // counts as 1 of the 3
     const codes = [];
     for (let i = 0; i < 4; i++) {
-      const res = await fetch(`${t.base}/api/events/${e.id}/offers`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': `10.0.0.${i}` }, body: JSON.stringify(driver({ phone: `0770090020${i}` })) });
+      const res = await fetch(`${t.base}/api/events/${e.id}/offers`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session}`, 'X-Forwarded-For': `10.0.0.${i}` }, body: JSON.stringify(driver()) });
       codes.push(res.status);
     }
     await t.stop();
@@ -169,7 +174,7 @@ describe('Hostile input', () => {
   });
 
   test('oversized body → 413, not a crash', async () => {
-    const r = await s.api('POST', `/api/events/${ev.id}/offers`, driver({ notes: 'x'.repeat(25_000) }));
+    const r = await postOffer(s, ev.id, driver({ notes: 'x'.repeat(25_000) }));
     assert.equal(r.status, 413);
     assert.ok(s.alive());
   });
@@ -177,7 +182,7 @@ describe('Hostile input', () => {
   test('prototype-pollution payloads are inert', async () => {
     const body = JSON.stringify({ ...driver({ phone: '07700 900321' }), __proto__: { isAdmin: true }, constructor: { prototype: { isAdmin: true } } })
       .replace('{', '{"__proto__":{"polluted":"yes"},');
-    const r = await s.api('POST', `/api/events/${ev.id}/offers`, body);
+    const r = await postOffer(s, ev.id, body);
     assert.ok([201, 400].includes(r.status));
     assert.equal(({}).polluted, undefined);
     const list = await s.api('GET', '/api/events');
@@ -212,7 +217,7 @@ describe('Hostile input', () => {
 
   test('errors never reveal stack traces or file paths', async () => {
     const rs = await Promise.all([
-      s.api('POST', `/api/events/${ev.id}/offers`, '{bad json'),
+      postOffer(s, ev.id, '{bad json'),
       s.api('GET', '/api/events/missing'),
       s.api('POST', '/api/me/requests/x/accept', {}, 'r.nope'),
     ]);

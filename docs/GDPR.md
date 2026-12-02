@@ -25,6 +25,13 @@ Not collected: email, home address, GPS, date of birth, payment details, IP logs
 
 If FlowRide is run by a religious not-for-profit only for its members, Art. 9(2)(d) may also apply. Consent is still the cleaner basis for an open community tool.
 
+## 3b. Driver accounts
+- **What's stored:** email (encrypted, plus a keyed hash for sign-in), a keyed hash of the password-derived key (the password itself never reaches the server), name, encrypted phone number, and the driver's usual lift.
+- **Lawful basis:** consent at sign-up, which explains that the details are kept to arrange lifts and shared with accepted riders. 18+ is confirmed.
+- **Retention:** accounts are kept until deleted, and deleted automatically after 12 months without use (`ACCOUNT_RETENTION_DAYS`). Lifts and requests still go 7 days after each event.
+- **Rights:** Account page → *Download my data* and *Delete my account* (password required). Deleting removes the account, its lifts, their riders' requests, sessions and alert devices.
+- **No email resets:** email isn't verified or used for resets. A one-time recovery code is shown at sign-up instead, so nothing is sent to an address that might not be the user's.
+
 ## 3a. Hosting and international transfers
 On the default Cloudflare hosting, the D1 database uses the **EU jurisdiction**, so data is stored and processed in EU data centres. The UK recognises EU data protection as adequate. Cloudflare acts as a processor under its Data Processing Addendum, and the privacy notice names it. Phone numbers are encrypted with your own key before storage, so Cloudflare holds only ciphertext.
 

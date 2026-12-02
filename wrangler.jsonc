@@ -1,5 +1,6 @@
 // Cloudflare Workers config for FlowRide (free plan).
-// Secrets (set by CI, never stored here): DATA_KEY, ADMIN_TOKEN, CONTROLLER_NAME, PRIVACY_EMAIL.
+// Secrets (set by CI, never stored here): DATA_KEY, ADMIN_TOKEN, CONTROLLER_NAME, PRIVACY_EMAIL,
+// and optionally SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, MAIL_FROM for email alerts.
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "flowride",
@@ -13,7 +14,7 @@
     // Missing files get a real 404 (a missing script must never be answered with the app page).
     "not_found_handling": "none",
     // API calls, plus the app's own page addresses (served the app shell by the Worker).
-    "run_worker_first": ["/api/*", "/.well-known/*", "/e/*", "/m/*", "/me", "/privacy", "/organisers"]
+    "run_worker_first": ["/api/*", "/.well-known/*", "/e/*", "/m/*", "/me", "/privacy", "/organisers", "/login", "/account"]
   },
   "d1_databases": [
     {
@@ -24,7 +25,7 @@
       "migrations_dir": "migrations"
     }
   ],
-  "triggers": { "crons": ["17 * * * *"] },
+  "triggers": { "crons": ["*/15 * * * *"] },
   "vars": {
     "RETENTION_DAYS": "7",
     "SEED_DEMO": "1",

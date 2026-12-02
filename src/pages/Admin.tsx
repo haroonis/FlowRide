@@ -60,7 +60,7 @@ export default function Admin() {
                 {open.offers.map((o: any) => (
                   <div key={o.id} className="rounded-xl bg-slate-50 p-3">
                     <div className="flex items-center justify-between gap-2">
-                      <p><b>{o.name}</b> · {o.area} · {o.depart_time} · {o.seats_left}/{o.seats} free</p>
+                      <p><b>{o.name}</b> · {o.area} · {o.depart_time} · {o.seats_left}/{o.seats} free · <span className={o.listing === 'listed' ? 'font-semibold text-emerald-700' : 'text-slate-500'}>{({ listed: 'listed', confirm_now: 'awaiting confirmation', scheduled: 'not confirmed yet', missed: 'not confirmed in time', ended: 'ended' } as Record<string, string>)[o.listing] ?? o.listing}</span></p>
                       <button className="text-red-600" aria-label={`Remove ${o.name}`} onClick={async () => { if (confirm(`Remove ${o.name}'s lift?`)) { await api.admin.removeOffer(token, o.id); openEvent(e.id); load(); } }}><Trash2 className="h-4 w-4" /></button>
                     </div>
                     {o.requests.map((r: any) => (

@@ -8,12 +8,12 @@ Drivers offer spare seats, riders ask for one, and once the driver accepts, both
 ## How it works
 
 1. **An organiser** creates an event at `/organisers` and posts its link in the community WhatsApp group (there's a one-tap "Share to WhatsApp group" button).
-2. **A driver** opens the link and taps *Offer seats*: first name, the area they leave from, departure time, seats and mobile number.
-3. **A rider** picks a car and taps *Request seat*.
-4. **The driver** sees the request on *My rides* and taps *Accept*.
-5. **Only then** both of them get a **WhatsApp** button (a `wa.me` click-to-chat link with a friendly pre-filled message) and a **Call** button. Before that, nobody, not even the organiser, can see anyone's number.
+2. **A driver** signs in with email and password and sets up a lift: area, time, seats, notes. Their usual lift is remembered, and **Share again** copies a lift to another event.
+3. **Lifts are hidden until confirmed.** The driver confirms the lift is still on between **24 hours and 30 minutes before** the event. Offering inside that window counts as confirming. Drivers get a reminder (push, and email if set up) when it's time. Unconfirmed lifts are never listed; riders just see "2 more drivers plan to go".
+4. **A rider** picks a confirmed car and taps *Request seat*. No account is needed: riders get a private link saved on their phone.
+5. **The driver** accepts on *My rides*. **Only then** do both get **WhatsApp** and **Call** buttons. Before that, nobody, not even the organiser, can see anyone's number.
 
-There are no logins. Each person gets a **private link** that is saved on their phone. They can also send it to themselves on WhatsApp to open it on another device.
+Passwords never leave the phone. The browser turns them into a key with PBKDF2 (600,000 rounds), so the server stays within Cloudflare's free CPU limit, and a stolen database still needs the full work per guess. A recovery code shown at sign-up replaces email-based resets.
 
 ## Privacy (UK GDPR) in one paragraph
 
@@ -47,7 +47,7 @@ The same code also runs as a normal Node server, with SQLite in a single file:
 ## Tests
 
 ```bash
-npm run build && npm test                         # 159 tests against the Node host
+npm run build && npm test                         # 183 tests against the Node host
 FLOWRIDE_TARGET=worker npm test                   # the same tests against Cloudflare Workers (local D1)
 ```
 
@@ -58,6 +58,8 @@ FLOWRIDE_TARGET=worker npm test                   # the same tests against Cloud
 | `edge.test.mjs` | names in many scripts, Arabic/Urdu digits in phone numbers, race conditions, deletions mid-flow, UK clock changes, load |
 | `e2e.test.mjs` | the full driver → rider → WhatsApp flow on an iPhone-sized screen |
 | `e2e-edge.test.mjs` | script injection, 320px screens, other time zones, offline, private mode, the native app bridge, WCAG 2.2 AA accessibility |
+| `accounts.test.mjs` | driver accounts, lock-outs, recovery codes, the confirmation window, reminders, Share again, email alerts (via a fake mail relay), account deletion |
+| `alerts.test.mjs` | push alerts and their signatures |
 | `phone.test.mjs` | phone number parsing |
 
 Security design and the UK good-practice checklist: [docs/SECURITY.md](docs/SECURITY.md).

@@ -8,6 +8,7 @@ import { newId, newToken, safeEqual, sha256Hex, type Vault } from './crypto.ts';
 import { normalisePhone } from './phone.ts';
 import { SECURITY_HEADERS } from './headers.ts';
 import { checkEndpoint, createPusher } from './push.ts';
+import type { Mailer } from './mail.ts';
 
 export interface Config {
   adminToken: string | null;
@@ -22,6 +23,9 @@ export interface Config {
   seedDemo: boolean;
   hosting: string | null;    // named in the privacy notice, e.g. 'Cloudflare, Inc. (data stored in the EU)'
   pushTestHost: string | null; // automated tests only: lets alerts go to a local fake push service
+  confirmOpensHours: number;   // drivers can confirm a lift from this long before the event starts…
+  confirmClosesMinutes: number; // …until this long before. Unconfirmed lifts are never listed.
+  accountRetentionDays: number; // accounts unused for this long are deleted
 }
 
 export interface Deps {
@@ -32,6 +36,8 @@ export interface Deps {
   clientIp: (c: Context) => string;
   /** Runs work after the reply is sent (Workers: waitUntil). */
   background?: (c: Context, work: Promise<unknown>) => void;
+  /** Sends email alerts to drivers. Optional: without it, alerts go by push only. */
+  mailer?: Mailer | null;
 }
 
 /** Reads settings from environment variables (Node) or Worker vars/secrets (Cloudflare). */
@@ -56,6 +62,9 @@ export function configFromEnv(env: Record<string, unknown>): Config {
     seedDemo: s('SEED_DEMO') !== '0',
     hosting: s('HOSTING_PROVIDER') ?? null,
     pushTestHost: s('PUSH_TEST_HOST') ?? null,
+    confirmOpensHours: Number(s('CONFIRM_OPENS_HOURS') ?? 24),
+    confirmClosesMinutes: Number(s('CONFIRM_CLOSES_MINUTES') ?? 30),
+    accountRetentionDays: Number(s('ACCOUNT_RETENTION_DAYS') ?? 365),
   };
 }
 
@@ -92,7 +101,8 @@ const NOW_SQL = `strftime('%Y-%m-%dT%H:%M:%fZ','now')`;
 // ---------- rows ----------
 
 interface EventRow { id: string; title: string; venue: string; address: string; starts_at: string; description: string; purged_at: string | null }
-interface OfferRow { id: string; event_id: string; name: string; area: string; depart_time: string; seats: number; notes: string; phone: string; phone_hmac: string; token_hash: string; whatsapp: number; created_at: string }
+interface OfferRow { id: string; event_id: string; name: string; area: string; depart_time: string; seats: number; notes: string; phone: string; phone_hmac: string; token_hash: string; whatsapp: number; created_at: string; user_id: string | null; confirmed_at: string | null; reminded_at: string | null }
+interface UserRow { id: string; email: string; email_hmac: string; pw_hash: string; recovery_hash: string; name: string; phone: string; phone_hmac: string; whatsapp: number; email_alerts: number; default_area: string; default_seats: number; default_depart: string; default_notes: string; created_at: string; last_seen_at: string }
 interface RequestRow { id: string; offer_id: string; name: string; area: string; passengers: number; message: string; phone: string; phone_hmac: string; token_hash: string; whatsapp: number; status: string; created_at: string; updated_at: string }
 
 const publicEvent = (e: EventRow) => ({
@@ -126,7 +136,7 @@ export async function seedDemoOnce(db: Db) {
 
 // ---------- the API ----------
 
-export function createApi({ db, vault, config, clientIp, background }: Deps) {
+export function createApi({ db, vault, config, clientIp, background, mailer }: Deps) {
   const app = new Hono();
   const pusher = createPusher(db, vault, config.securityEmail);
   const later = (c: Context, work: Promise<unknown>) => {
@@ -135,14 +145,34 @@ export function createApi({ db, vault, config, clientIp, background }: Deps) {
   };
 
   // Alerts: an empty push to every device registered for the given lift(s) or request(s).
-  async function alert(where: 'offer_id' | 'request_id', ids: string[]) {
+  // Lifts also alert the driver's account devices, and (if set up) send the driver an email.
+  async function alert(where: 'offer_id' | 'request_id', ids: string[], email?: (eventTitle: string) => { subject: string; text: string }) {
     if (!ids.length) return;
-    const subs = await db.all<{ id: string; endpoint: string }>(
-      `SELECT id, endpoint FROM push_subs WHERE ${where} IN (${ids.map(() => '?').join(',')})`, ...ids);
-    await Promise.all(subs.map(async sub => {
+    const list = ids.map(() => '?').join(',');
+    const subs = await db.all<{ id: string; endpoint: string }>(where === 'offer_id'
+      ? `SELECT id, endpoint FROM push_subs WHERE offer_id IN (${list}) OR user_id IN (SELECT user_id FROM offers WHERE id IN (${list}) AND user_id IS NOT NULL)`
+      : `SELECT id, endpoint FROM push_subs WHERE request_id IN (${list})`, ...ids, ...(where === 'offer_id' ? ids : []));
+    const jobs: Promise<unknown>[] = subs.map(async sub => {
       if (await pusher.send(await vault.decrypt(sub.endpoint)) === 'gone') await db.run(`DELETE FROM push_subs WHERE id = ?`, sub.id);
-    }));
+    });
+    if (email && mailer && where === 'offer_id') {
+      const drivers = await db.all<{ email: string; title: string }>(`
+        SELECT u.email, e.title FROM offers o JOIN users u ON u.id = o.user_id JOIN events e ON e.id = o.event_id
+        WHERE o.id IN (${list}) AND u.email_alerts = 1`, ...ids);
+      for (const d of drivers) {
+        const msg = email(d.title);
+        jobs.push(vault.decrypt(d.email).then(to => mailer.send(to, msg.subject, msg.text)));
+      }
+    }
+    await Promise.all(jobs);
   }
+  const siteUrl = (c?: Context) => config.publicUrl ?? (c ? new URL(c.req.url).origin : '');
+  const londonTime = (iso: string) => new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/London', weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', hour12: true }).format(new Date(iso));
+  const mails = {
+    newRequest: (url: string) => (title: string) => ({ subject: `Someone asked for a seat: ${title}`, text: `Someone has asked for a seat in your lift to ${title}.\n\nOpen FlowRide to accept or decline:\n${url}/me\n\nYou can turn off email alerts on that page.` }),
+    cancelled: (url: string) => (title: string) => ({ subject: `A rider cancelled: ${title}`, text: `A rider has cancelled their seat in your lift to ${title}.\n\nSee your lift:\n${url}/me` }),
+    confirm: (url: string, closes: string) => (title: string) => ({ subject: `Please confirm your lift: ${title}`, text: `Is your lift to ${title} still on?\n\nRiders can't see it until you confirm. Please confirm by ${londonTime(closes)}:\n${url}/me\n\nIf you're no longer going, you can delete the lift there.` }),
+  };
 
   app.use('*', async (c, next) => {
     await next();
@@ -204,6 +234,21 @@ export function createApi({ db, vault, config, clientIp, background }: Deps) {
     (await db.first<{ n: number }>(`SELECT ${SEATS_LEFT} AS n FROM offers o WHERE o.id = ?`, offerId))?.n ?? 0;
   const contact = async (row: { phone: string; whatsapp: number }) => ({ phone: '+' + await vault.decrypt(row.phone), whatsapp: !!row.whatsapp });
 
+  // A lift is only listed once its driver confirms it, between confirmOpensHours and
+  // confirmClosesMinutes before the event starts.
+  const confirmWindow = (startsAt: string) => {
+    const start = new Date(startsAt).getTime();
+    return { opens: new Date(start - config.confirmOpensHours * 3600_000).toISOString(), closes: new Date(start - config.confirmClosesMinutes * 60_000).toISOString() };
+  };
+  type Listing = 'listed' | 'confirm_now' | 'scheduled' | 'missed' | 'ended';
+  function listing(o: { confirmed_at: string | null }, startsAt: string, now = Date.now()): Listing {
+    const w = confirmWindow(startsAt);
+    if (now >= new Date(startsAt).getTime()) return o.confirmed_at ? 'ended' : 'missed';
+    if (o.confirmed_at) return 'listed';
+    if (now < new Date(w.opens).getTime()) return 'scheduled';
+    return now < new Date(w.closes).getTime() ? 'confirm_now' : 'missed';
+  }
+
   // ---------- public ----------
 
   app.get('/api/config', async c => reply(c, {
@@ -216,45 +261,65 @@ export function createApi({ db, vault, config, clientIp, background }: Deps) {
   app.get('/api/events', async c => {
     if (config.seedDemo) await seedDemoOnce(db);
     const since = new Date(Date.now() - 3 * 3600_000).toISOString(); // keep showing for 3h after start
-    const rows = await db.all<EventRow & { drivers: number; seats_left: number }>(`
+    const rows = await db.all<EventRow & { drivers: number; seats_left: number; planned: number }>(`
       SELECT e.*,
-        (SELECT COUNT(*) FROM offers o WHERE o.event_id = e.id) AS drivers,
-        (SELECT COALESCE(SUM(MAX(0, ${SEATS_LEFT})),0) FROM offers o WHERE o.event_id = e.id) AS seats_left
+        (SELECT COUNT(*) FROM offers o WHERE o.event_id = e.id AND o.confirmed_at IS NOT NULL) AS drivers,
+        (SELECT COALESCE(SUM(MAX(0, ${SEATS_LEFT})),0) FROM offers o WHERE o.event_id = e.id AND o.confirmed_at IS NOT NULL) AS seats_left,
+        (SELECT COUNT(*) FROM offers o WHERE o.event_id = e.id AND o.confirmed_at IS NULL) AS planned
       FROM events e WHERE e.starts_at > ? ORDER BY e.starts_at`, since);
-    return reply(c, rows.map(e => ({ ...publicEvent(e), drivers: e.drivers, seats_left: e.seats_left })));
+    const now = Date.now();
+    return reply(c, rows.map(e => ({
+      ...publicEvent(e), drivers: e.drivers, seats_left: e.seats_left,
+      planned: now < new Date(confirmWindow(e.starts_at).closes).getTime() ? e.planned : 0,
+      ...confirmWindow(e.starts_at),
+    })));
   });
 
   app.get('/api/events/:id', async c => {
     const e = await getEvent(c.req.param('id'));
-    const offers = (await offersFor(e.id)).map(o => ({
+    const all = await offersFor(e.id);
+    // Riders only ever see confirmed lifts; planned ones are just counted (no names).
+    const offers = all.filter(o => o.confirmed_at).map(o => ({
       id: o.id, name: firstName(o.name), area: o.area, depart_time: o.depart_time,
       seats: o.seats, seats_left: Math.max(0, o.seats_left), notes: o.notes,
     }));
-    return reply(c, { ...publicEvent(e), offers });
+    const w = confirmWindow(e.starts_at);
+    const planned = Date.now() < new Date(w.closes).getTime() ? all.filter(o => !o.confirmed_at).length : 0;
+    return reply(c, { ...publicEvent(e), offers, planned, ...w });
   });
 
+  // Drivers offer lifts from their account. The lift is listed only once confirmed (see confirmWindow).
   app.post('/api/events/:id/offers', async c => {
+    const user = await signedIn(c);
     await limitSignups(c);
     const e = await getEvent(c.req.param('id'));
-    assertOpen(e);
     const b = await readJson(c);
-    requireTrue(b.consent, 'Please agree to share your number with riders you accept');
-    requireTrue(b.adult, 'You must be 18 or over to offer a lift');
+    const { id, token, status } = await createOffer(user, e, b);
+    return reply(c, { id, token, listing: status, ...confirmWindow(e.starts_at) }, 201);
+  });
+
+  async function createOffer(user: UserRow, e: EventRow, b: Record<string, unknown>) {
+    assertOpen(e);
+    const w = confirmWindow(e.starts_at);
+    if (Date.now() >= new Date(w.closes).getTime())
+      throw new HttpError(409, `It's too late to offer a lift for this event: lifts must be confirmed at least ${config.confirmClosesMinutes} minutes before it starts`);
     const depart = text(b.depart_time, 'Departure time', { max: 5 });
     if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(depart)) throw new HttpError(400, 'Departure time must look like 12:30');
-    const name = text(b.name, 'Name', { max: 40 }), area = text(b.area, 'Area', { max: 40 });
-    const seats = int(b.seats, 'Seats', 1, 8), notes = optionalText(b.notes, 'Notes', 200), p = phone(b.phone);
+    const area = text(b.area, 'Area', { max: 40 });
+    const seats = int(b.seats, 'Seats', 1, 8), notes = optionalText(b.notes, 'Notes', 200);
+    // Offering inside the confirmation window counts as confirming: the driver is clearly going.
+    const confirmed = Date.now() >= new Date(w.opens).getTime() ? new Date().toISOString() : null;
     const id = newId(), token = newToken('o');
-    await db.run(`INSERT INTO offers (id,event_id,name,area,depart_time,seats,notes,phone,phone_hmac,whatsapp,token_hash)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?)`, id, e.id, name, area, depart, seats, notes,
-      await vault.encrypt(p), await vault.blindIndex(p), b.whatsapp === false ? 0 : 1, await sha256Hex(token));
-    return reply(c, { id, token }, 201);
-  });
+    await db.run(`INSERT INTO offers (id,event_id,name,area,depart_time,seats,notes,phone,phone_hmac,whatsapp,token_hash,user_id,confirmed_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, e.id, user.name, area, depart, seats, notes,
+      user.phone, user.phone_hmac, b.whatsapp === undefined ? user.whatsapp : b.whatsapp === false ? 0 : 1, await sha256Hex(token), user.id, confirmed);
+    return { id, token, status: confirmed ? 'listed' as const : 'scheduled' as const };
+  }
 
   app.post('/api/offers/:id/requests', async c => {
     await limitSignups(c);
     const o = await db.first<OfferRow>(`SELECT * FROM offers WHERE id = ?`, c.req.param('id'));
-    if (!o) throw new HttpError(404, 'This lift is no longer available');
+    if (!o || !o.confirmed_at) throw new HttpError(404, 'This lift is no longer available');
     assertOpen(await getEvent(o.event_id));
     const b = await readJson(c);
     requireTrue(b.consent, 'Please agree to share your number with the driver if they accept');
@@ -277,7 +342,7 @@ export function createApi({ db, vault, config, clientIp, background }: Deps) {
       if (/UNIQUE/i.test(String((err as Error)?.message))) throw new HttpError(409, 'You have already requested this lift');
       throw err;
     }
-    later(c, alert('offer_id', [o.id]));
+    later(c, alert('offer_id', [o.id], mails.newRequest(siteUrl(c))));
     return reply(c, { id, token }, 201);
   });
 
@@ -308,10 +373,13 @@ export function createApi({ db, vault, config, clientIp, background }: Deps) {
         status: r.status, created_at: r.created_at,
         ...(r.status === 'accepted' ? { contact: await contact(r) } : {}),
       })));
-      const { phone: ph, phone_hmac: _m, token_hash: _t, whatsapp, ...rest } = offer;
+      const { phone: ph, phone_hmac: _m, token_hash: _t, user_id: _u, reminded_at: _r, whatsapp, ...rest } = offer;
       return {
         kind: 'offer', event: publicEvent(event),
-        offer: { ...rest, phone: '+' + await vault.decrypt(ph), whatsapp: !!whatsapp, seats_left: await seatsLeft(offer.id) },
+        offer: {
+          ...rest, phone: '+' + await vault.decrypt(ph), whatsapp: !!whatsapp, seats_left: await seatsLeft(offer.id),
+          listing: listing(offer, event.starts_at), ...confirmWindow(event.starts_at),
+        },
         requests,
         alerts: (await db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM push_subs WHERE offer_id = ?`, offer.id))?.n ?? 0,
       };
@@ -342,10 +410,7 @@ export function createApi({ db, vault, config, clientIp, background }: Deps) {
     return reply(c, { exported_at: new Date().toISOString(), note: 'All personal data FlowRide holds for this entry.', ...await describe(o) });
   });
 
-  app.post('/api/me/requests/:id/:action{accept|decline}', async c => {
-    const o = await owner(c);
-    if (o.kind !== 'offer') throw new HttpError(403, 'Only the driver can do this');
-    const id = c.req.param('id'), action = c.req.param('action');
+  async function respond(c: Context, o: Owner & { kind: 'offer' }, id: string, action: string) {
     if (action === 'accept') {
       // One statement: checks the seats left at the moment it accepts, so two accepts at once can't over-fill a car.
       const { changes } = await db.run(`
@@ -367,32 +432,48 @@ export function createApi({ db, vault, config, clientIp, background }: Deps) {
         if (r.status === 'cancelled') throw new HttpError(409, 'The rider cancelled this request');
       } else later(c, alert('request_id', [id]));
     }
-    return reply(c, await describe(o));
+    return describe(o);
+  }
+
+  /** Deletes a lift and everything attached to it, telling its riders first. */
+  async function deleteOffer(offerId: string) {
+    const riders = await db.all<{ id: string }>(`SELECT id FROM requests WHERE offer_id = ? AND status IN ('pending','accepted')`, offerId);
+    await alert('request_id', riders.map(r => r.id)).catch(() => {});
+    await db.batch([
+      { sql: `DELETE FROM requests WHERE offer_id = ?`, params: [offerId] },
+      { sql: `DELETE FROM offers WHERE id = ?`, params: [offerId] },
+    ]);
+  }
+
+  app.post('/api/me/requests/:id/:action{accept|decline}', async c => {
+    const o = await owner(c);
+    if (o.kind !== 'offer') throw new HttpError(403, 'Only the driver can do this');
+    return reply(c, await respond(c, o, c.req.param('id'), c.req.param('action')));
   });
 
   app.post('/api/me/cancel', async c => {
     const o = await owner(c);
     if (o.kind !== 'request') throw new HttpError(400, 'Drivers can withdraw by deleting their lift');
     const { changes } = await db.run(`UPDATE requests SET status = 'cancelled', updated_at = ${NOW_SQL} WHERE id = ? AND status IN ('pending','accepted')`, o.row.id);
-    if (changes) later(c, alert('offer_id', [o.row.offer_id]));
+    if (changes) later(c, alert('offer_id', [o.row.offer_id], mails.cancelled(siteUrl(c))));
     return reply(c, await describe(await owner(c)));
   });
 
   // Right to erasure: removes the entry and (for drivers) every request made to it.
   app.delete('/api/me', async c => {
     const o = await owner(c);
-    if (o.kind === 'offer') {
-      // Tell riders before their entries disappear; they'll see the lift has gone.
-      const riders = await db.all<{ id: string }>(`SELECT id FROM requests WHERE offer_id = ? AND status IN ('pending','accepted')`, o.row.id);
-      await alert('request_id', riders.map(r => r.id)).catch(() => {});
-    }
-    if (o.kind === 'offer') await db.batch([
-      { sql: `DELETE FROM requests WHERE offer_id = ?`, params: [o.row.id] },
-      { sql: `DELETE FROM offers WHERE id = ?`, params: [o.row.id] },
-    ]);
+    if (o.kind === 'offer') await deleteOffer(o.row.id);
     else await db.run(`DELETE FROM requests WHERE id = ?`, o.row.id);
     return reply(c, { deleted: true });
   });
+
+  /** Registers a device for alerts (at most 5 per lift/request/account: the oldest is dropped). */
+  async function addPushSub(col: 'offer_id' | 'request_id' | 'user_id', ownerId: string, endpoint: string) {
+    const mac = await vault.blindIndex(endpoint);
+    if (await db.first(`SELECT 1 FROM push_subs WHERE endpoint_hmac = ? AND ${col} = ?`, mac, ownerId)) return;
+    await db.run(`DELETE FROM push_subs WHERE id IN (SELECT id FROM push_subs WHERE ${col} = ? ORDER BY created_at DESC LIMIT -1 OFFSET 4)`, ownerId);
+    await db.run(`INSERT OR IGNORE INTO push_subs (id, ${col}, endpoint, endpoint_hmac) VALUES (?,?,?,?)`, newId(), ownerId, await vault.encrypt(endpoint), mac);
+  }
 
   // Alerts on this device for this lift/request. Turned on by the person, with the browser's own permission prompt.
   app.post('/api/me/push', async c => {
@@ -400,22 +481,240 @@ export function createApi({ db, vault, config, clientIp, background }: Deps) {
     const b = await readJson(c);
     const endpoint = checkEndpoint(b.endpoint, config.pushTestHost);
     if (!endpoint) throw new HttpError(400, 'That is not a browser push address');
-    const mac = await vault.blindIndex(endpoint);
-    const [offerId, requestId] = o.kind === 'offer' ? [o.row.id, null] : [null, o.row.id];
-    const exists = await db.first(`SELECT 1 FROM push_subs WHERE endpoint_hmac = ? AND COALESCE(offer_id,'') = ? AND COALESCE(request_id,'') = ?`, mac, offerId ?? '', requestId ?? '');
-    if (!exists) {
-      const col = o.kind === 'offer' ? 'offer_id' : 'request_id';
-      // At most 5 devices per booking: drop the oldest.
-      await db.run(`DELETE FROM push_subs WHERE id IN (SELECT id FROM push_subs WHERE ${col} = ? ORDER BY created_at DESC LIMIT -1 OFFSET 4)`, o.row.id);
-      await db.run(`INSERT OR IGNORE INTO push_subs (id, offer_id, request_id, endpoint, endpoint_hmac) VALUES (?,?,?,?,?)`,
-        newId(), offerId, requestId, await vault.encrypt(endpoint), mac);
-    }
+    await addPushSub(o.kind === 'offer' ? 'offer_id' : 'request_id', o.row.id, endpoint);
     return reply(c, { alerts: true }, 201);
   });
 
   app.delete('/api/me/push', async c => {
     const o = await owner(c);
     await db.run(`DELETE FROM push_subs WHERE ${o.kind === 'offer' ? 'offer_id' : 'request_id'} = ?`, o.row.id);
+    return reply(c, { alerts: false });
+  });
+
+  // ---------- driver accounts ----------
+  // The browser turns the password into a key with PBKDF2 (600,000 rounds), so the slow, deliberate
+  // work happens on the phone and the server stays within Cloudflare's free CPU limit. The server
+  // stores only a keyed hash of that key, so a stolen database still needs the full PBKDF2 work per guess.
+
+  const KEY_RE = /^[A-Za-z0-9_-]{43}$/;
+  const clientKey = (v: unknown) => { if (typeof v !== 'string' || !KEY_RE.test(v)) throw new HttpError(400, 'Invalid sign-in data'); return v; };
+  const normEmail = (v: unknown) => {
+    const e = typeof v === 'string' ? v.trim().toLowerCase() : '';
+    if (e.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)) throw new HttpError(400, 'Enter a valid email address');
+    return e;
+  };
+  const emailHmac = (e: string) => vault.blindIndex('email:' + e);
+  const pwHash = (key: string) => vault.blindIndex('pw:' + key);
+  const RC_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const newRecoveryCode = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => RC_ALPHABET[b % RC_ALPHABET.length]).join('').replace(/(.{4})(?!$)/g, '$1-');
+  const rcHash = (code: unknown) => vault.blindIndex('rc:' + String(code ?? '').toUpperCase().replace(/[^A-Z0-9]/g, ''));
+  const SESSION_DAYS = 30;
+
+  async function newSession(userId: string) {
+    const token = 's.' + newToken('o').slice(2);
+    await db.run(`INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?,?,?)`, await sha256Hex(token), userId, Date.now() + SESSION_DAYS * 86400_000);
+    await db.run(`UPDATE users SET last_seen_at = ${NOW_SQL} WHERE id = ?`, userId);
+    return token;
+  }
+
+  async function signedIn(c: Context): Promise<UserRow> {
+    const key = await ipKey(c, 'sess');
+    if (await peek(key) >= config.linkMaxFails) throw new HttpError(429, 'Too many attempts. Please wait 15 minutes.');
+    const m = /^Bearer\s+(s\.[A-Za-z0-9_-]{20,64})$/.exec(c.req.header('Authorization') ?? '');
+    if (!m) throw new HttpError(401, 'Please sign in');
+    const user = await db.first<UserRow>(`SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ?`, await sha256Hex(m[1]), Date.now());
+    if (!user) { await count(key, 15 * 60_000); throw new HttpError(401, 'Your session has ended. Please sign in again.'); }
+    if (Date.now() - new Date(user.last_seen_at).getTime() > 86400_000) await db.run(`UPDATE users SET last_seen_at = ${NOW_SQL} WHERE id = ?`, user.id);
+    return user;
+  }
+
+  async function checkLoginLimits(c: Context, emailMac: string) {
+    const ipK = await ipKey(c, 'login'), emK = `login-e:${emailMac.slice(0, 32)}`;
+    if (await peek(ipK) >= config.adminMaxFails || await peek(emK) >= config.adminMaxFails)
+      throw new HttpError(429, 'Too many attempts. Please wait 15 minutes and try again.');
+    return async () => { await count(ipK, 15 * 60_000); await count(emK, 15 * 60_000); };
+  }
+
+  async function profile(user: UserRow) {
+    return {
+      email: await vault.decrypt(user.email), name: user.name, phone: '+' + await vault.decrypt(user.phone),
+      whatsapp: !!user.whatsapp, email_alerts: !!user.email_alerts, email_available: !!mailer,
+      defaults: { area: user.default_area, seats: user.default_seats, depart_time: user.default_depart, notes: user.default_notes },
+      created_at: user.created_at,
+    };
+  }
+
+  app.post('/api/auth/signup', async c => {
+    await limitSignups(c);
+    const b = await readJson(c);
+    requireTrue(b.consent, 'Please agree to share your number with riders you accept');
+    requireTrue(b.adult, 'You must be 18 or over to offer lifts');
+    const email = normEmail(b.email), key = clientKey(b.key);
+    const name = text(b.name, 'Name', { max: 40 }), p = phone(b.phone);
+    const mac = await emailHmac(email);
+    if (await db.first(`SELECT 1 FROM users WHERE email_hmac = ?`, mac)) throw new HttpError(409, 'There is already an account with this email. Please sign in.');
+    const id = newId(12), recovery = newRecoveryCode();
+    await db.run(`INSERT INTO users (id,email,email_hmac,pw_hash,recovery_hash,name,phone,phone_hmac,whatsapp) VALUES (?,?,?,?,?,?,?,?,?)`,
+      id, await vault.encrypt(email), mac, await pwHash(key), await rcHash(recovery), name, await vault.encrypt(p), await vault.blindIndex(p), b.whatsapp === false ? 0 : 1);
+    const user = (await db.first<UserRow>(`SELECT * FROM users WHERE id = ?`, id))!;
+    return reply(c, { session: await newSession(id), recovery_code: recovery, user: await profile(user) }, 201);
+  });
+
+  app.post('/api/auth/login', async c => {
+    const b = await readJson(c);
+    const email = normEmail(b.email), key = clientKey(b.key);
+    const mac = await emailHmac(email);
+    const failed = await checkLoginLimits(c, mac);
+    const user = await db.first<UserRow>(`SELECT * FROM users WHERE email_hmac = ?`, mac);
+    const ok = await safeEqual(await pwHash(key), user?.pw_hash ?? 'no-such-user');
+    if (!user || !ok) { await failed(); throw new HttpError(401, "That email and password don't match"); }
+    return reply(c, { session: await newSession(user.id), user: await profile(user) });
+  });
+
+  // Forgotten password: the recovery code shown at sign-up replaces email-based resets.
+  app.post('/api/auth/reset', async c => {
+    const b = await readJson(c);
+    const email = normEmail(b.email), key = clientKey(b.key);
+    const mac = await emailHmac(email);
+    const failed = await checkLoginLimits(c, mac);
+    const user = await db.first<UserRow>(`SELECT * FROM users WHERE email_hmac = ?`, mac);
+    const ok = await safeEqual(await rcHash(b.recovery_code), user?.recovery_hash ?? 'no-such-user');
+    if (!user || !ok) { await failed(); throw new HttpError(401, "That email and recovery code don't match"); }
+    const recovery = newRecoveryCode();
+    await db.batch([
+      { sql: `UPDATE users SET pw_hash = ?, recovery_hash = ? WHERE id = ?`, params: [await pwHash(key), await rcHash(recovery), user.id] },
+      { sql: `DELETE FROM sessions WHERE user_id = ?`, params: [user.id] }, // signs out every device
+    ]);
+    return reply(c, { session: await newSession(user.id), recovery_code: recovery, user: await profile(user) });
+  });
+
+  app.post('/api/auth/logout', async c => {
+    const m = /^Bearer\s+(s\.\S+)$/.exec(c.req.header('Authorization') ?? '');
+    if (m) await db.run(`DELETE FROM sessions WHERE token_hash = ?`, await sha256Hex(m[1]));
+    return reply(c, { signed_out: true });
+  });
+
+  async function accountView(user: UserRow) {
+    const offers = await db.all<OfferRow>(`SELECT o.* FROM offers o JOIN events e ON e.id = o.event_id WHERE o.user_id = ? ORDER BY e.starts_at`, user.id);
+    return {
+      user: await profile(user),
+      alerts: (await db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM push_subs WHERE user_id = ?`, user.id))?.n ?? 0,
+      offers: await Promise.all(offers.map(o => describe({ kind: 'offer', row: o }))),
+    };
+  }
+
+  app.get('/api/account', async c => reply(c, await accountView(await signedIn(c))));
+
+  app.patch('/api/account', async c => {
+    const user = await signedIn(c);
+    const b = await readJson(c);
+    const name = b.name === undefined ? user.name : text(b.name, 'Name', { max: 40 });
+    const p = b.phone === undefined ? null : phone(b.phone);
+    const whatsapp = b.whatsapp === undefined ? user.whatsapp : b.whatsapp === false ? 0 : 1;
+    const emailAlerts = b.email_alerts === undefined ? user.email_alerts : b.email_alerts === false ? 0 : 1;
+    const d = (b.defaults ?? {}) as Record<string, unknown>;
+    const depart = d.depart_time === undefined || d.depart_time === '' ? (d.depart_time === '' ? '' : user.default_depart) : text(d.depart_time, 'Departure time', { max: 5 });
+    if (depart && !/^([01]\d|2[0-3]):[0-5]\d$/.test(depart)) throw new HttpError(400, 'Departure time must look like 12:30');
+    const phoneEnc = p ? await vault.encrypt(p) : user.phone, phoneMac = p ? await vault.blindIndex(p) : user.phone_hmac;
+    await db.batch([
+      { sql: `UPDATE users SET name = ?, phone = ?, phone_hmac = ?, whatsapp = ?, email_alerts = ?, default_area = ?, default_seats = ?, default_depart = ?, default_notes = ? WHERE id = ?`,
+        params: [name, phoneEnc, phoneMac, whatsapp, emailAlerts,
+          d.area === undefined ? user.default_area : optionalText(d.area, 'Area', 40),
+          d.seats === undefined ? user.default_seats : int(d.seats, 'Seats', 1, 8),
+          depart, d.notes === undefined ? user.default_notes : optionalText(d.notes, 'Notes', 200), user.id] },
+      // Upcoming lifts use the new name and number too.
+      { sql: `UPDATE offers SET name = ?, phone = ?, phone_hmac = ?, whatsapp = ? WHERE user_id = ? AND event_id IN (SELECT id FROM events WHERE starts_at > ?)`,
+        params: [name, phoneEnc, phoneMac, whatsapp, user.id, new Date().toISOString()] },
+    ]);
+    return reply(c, await accountView((await db.first<UserRow>(`SELECT * FROM users WHERE id = ?`, user.id))!));
+  });
+
+  app.post('/api/account/password', async c => {
+    const user = await signedIn(c);
+    const b = await readJson(c);
+    const failed = await checkLoginLimits(c, user.email_hmac);
+    if (!await safeEqual(await pwHash(clientKey(b.current_key)), user.pw_hash)) { await failed(); throw new HttpError(401, 'Your current password is not right'); }
+    await db.batch([
+      { sql: `UPDATE users SET pw_hash = ? WHERE id = ?`, params: [await pwHash(clientKey(b.new_key)), user.id] },
+      { sql: `DELETE FROM sessions WHERE user_id = ?`, params: [user.id] }, // sign out everywhere else
+    ]);
+    return reply(c, { session: await newSession(user.id) });
+  });
+
+  app.get('/api/account/export', async c => {
+    const user = await signedIn(c);
+    c.header('Content-Disposition', 'attachment; filename="flowride-account.json"');
+    return reply(c, { exported_at: new Date().toISOString(), note: 'All personal data FlowRide holds for your account.', ...await accountView(user) });
+  });
+
+  // Right to erasure: the account, every lift it offered, and every request made to those lifts.
+  app.delete('/api/account', async c => {
+    const user = await signedIn(c);
+    const b = await readJson(c);
+    const failed = await checkLoginLimits(c, user.email_hmac);
+    if (!await safeEqual(await pwHash(clientKey(b.key)), user.pw_hash)) { await failed(); throw new HttpError(401, 'Your password is not right'); }
+    for (const o of await db.all<{ id: string }>(`SELECT id FROM offers WHERE user_id = ?`, user.id)) await deleteOffer(o.id);
+    await db.batch([
+      { sql: `DELETE FROM push_subs WHERE user_id = ?`, params: [user.id] },
+      { sql: `DELETE FROM sessions WHERE user_id = ?`, params: [user.id] },
+      { sql: `DELETE FROM users WHERE id = ?`, params: [user.id] },
+    ]);
+    return reply(c, { deleted: true });
+  });
+
+  async function myOffer(c: Context): Promise<Owner & { kind: 'offer' }> {
+    const user = await signedIn(c);
+    const row = await db.first<OfferRow>(`SELECT * FROM offers WHERE id = ? AND user_id = ?`, c.req.param('id') ?? '', user.id);
+    if (!row) throw new HttpError(404, 'Lift not found');
+    return { kind: 'offer', row };
+  }
+
+  app.post('/api/account/offers/:id/confirm', async c => {
+    const o = await myOffer(c);
+    const e = await getEvent(o.row.event_id);
+    const w = confirmWindow(e.starts_at), now = Date.now();
+    if (!o.row.confirmed_at) {
+      if (now < new Date(w.opens).getTime()) throw new HttpError(409, `You can confirm from ${londonTime(w.opens)}, ${config.confirmOpensHours} hours before the event`);
+      if (now >= new Date(w.closes).getTime()) throw new HttpError(409, `It's too late to confirm: lifts had to be confirmed by ${londonTime(w.closes)}`);
+      await db.run(`UPDATE offers SET confirmed_at = ${NOW_SQL} WHERE id = ? AND confirmed_at IS NULL`, o.row.id);
+    }
+    return reply(c, await describe({ kind: 'offer', row: (await db.first<OfferRow>(`SELECT * FROM offers WHERE id = ?`, o.row.id))! }));
+  });
+
+  // "Share again": copy a lift (area, seats, notes, time) to another event.
+  app.post('/api/account/offers/:id/share', async c => {
+    const o = await myOffer(c);
+    await limitSignups(c);
+    const b = await readJson(c);
+    const target = await getEvent(text(b.event_id, 'Event', { max: 20 }));
+    const user = (await db.first<UserRow>(`SELECT * FROM users WHERE id = ?`, o.row.user_id))!;
+    const r = await createOffer(user, target, {
+      area: o.row.area, seats: o.row.seats, notes: o.row.notes, whatsapp: !!o.row.whatsapp,
+      depart_time: typeof b.depart_time === 'string' && b.depart_time ? b.depart_time : o.row.depart_time,
+    });
+    return reply(c, { id: r.id, listing: r.status, ...confirmWindow(target.starts_at) }, 201);
+  });
+
+  app.post('/api/account/offers/:id/requests/:rid/:action{accept|decline}', async c =>
+    reply(c, await respond(c, await myOffer(c), c.req.param('rid'), c.req.param('action'))));
+
+  app.delete('/api/account/offers/:id', async c => {
+    const o = await myOffer(c);
+    await deleteOffer(o.row.id);
+    return reply(c, { deleted: true });
+  });
+
+  app.post('/api/account/push', async c => {
+    const user = await signedIn(c);
+    const b = await readJson(c);
+    const endpoint = checkEndpoint(b.endpoint, config.pushTestHost);
+    if (!endpoint) throw new HttpError(400, 'That is not a browser push address');
+    await addPushSub('user_id', user.id, endpoint);
+    return reply(c, { alerts: true }, 201);
+  });
+  app.delete('/api/account/push', async c => {
+    const user = await signedIn(c);
+    await db.run(`DELETE FROM push_subs WHERE user_id = ?`, user.id);
     return reply(c, { alerts: false });
   });
 
@@ -466,7 +765,7 @@ export function createApi({ db, vault, config, clientIp, background }: Deps) {
     const e = await getEvent(c.req.param('id'));
     const offers = await Promise.all((await offersFor(e.id)).map(async o => ({
       id: o.id, name: o.name, area: o.area, depart_time: o.depart_time, seats: o.seats,
-      seats_left: o.seats_left, notes: o.notes,
+      seats_left: o.seats_left, notes: o.notes, listing: listing(o, e.starts_at),
       requests: (await db.all<RequestRow>(`SELECT * FROM requests WHERE offer_id = ? ORDER BY created_at`, o.id)).map(r => ({
         id: r.id, name: r.name, area: r.area, passengers: r.passengers, status: r.status,
       })),
@@ -488,7 +787,8 @@ export function createApi({ db, vault, config, clientIp, background }: Deps) {
     if (!changes) throw new HttpError(404, 'Not found');
     return reply(c, { deleted: true });
   });
-  app.post('/api/admin/purge', async c => reply(c, { purged_events: await purgeExpired(db, config.retentionDays) }));
+  app.post('/api/admin/purge', async c => reply(c, await housekeeping(siteUrl(c))));
+  app.post('/api/admin/run-jobs', async c => reply(c, await housekeeping(siteUrl(c))));
 
   // Vulnerability disclosure contact (RFC 9116, recommended by the NCSC).
   app.get('/.well-known/security.txt', c => {
@@ -509,5 +809,31 @@ export function createApi({ db, vault, config, clientIp, background }: Deps) {
     return res;
   });
 
-  return app;
+  /**
+   * Scheduled housekeeping (every 15 minutes): erase old personal data, delete long-unused
+   * accounts, and remind drivers to confirm lifts once their confirmation window opens.
+   */
+  async function housekeeping(url = siteUrl()) {
+    const purged_events = await purgeExpired(db, config.retentionDays);
+    const stale = new Date(Date.now() - config.accountRetentionDays * 86400_000).toISOString();
+    const old = await db.all<{ id: string }>(`SELECT id FROM users WHERE last_seen_at < ?`, stale);
+    for (const u of old) {
+      for (const o of await db.all<{ id: string }>(`SELECT id FROM offers WHERE user_id = ?`, u.id)) await deleteOffer(o.id);
+      await db.run(`DELETE FROM users WHERE id = ?`, u.id);
+    }
+    const now = new Date();
+    const due = await db.all<OfferRow & { starts_at: string }>(`
+      SELECT o.*, e.starts_at FROM offers o JOIN events e ON e.id = o.event_id
+      WHERE o.confirmed_at IS NULL AND o.reminded_at IS NULL AND o.user_id IS NOT NULL
+        AND e.starts_at > ? AND e.starts_at <= ?`,
+      new Date(now.getTime() + config.confirmClosesMinutes * 60_000).toISOString(),
+      new Date(now.getTime() + config.confirmOpensHours * 3600_000).toISOString());
+    for (const o of due) {
+      const claimed = await db.run(`UPDATE offers SET reminded_at = ? WHERE id = ? AND reminded_at IS NULL`, now.toISOString(), o.id);
+      if (claimed.changes) await alert('offer_id', [o.id], mails.confirm(url, confirmWindow(o.starts_at).closes)).catch(e => console.error('Reminder failed:', e?.message));
+    }
+    return { purged_events, deleted_accounts: old.length, reminders_sent: due.length };
+  }
+
+  return Object.assign(app, { housekeeping });
 }

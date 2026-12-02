@@ -3,7 +3,7 @@
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { startServer, driver, rider, ADMIN } from './helpers.mjs';
+import { startServer, driver, rider, ADMIN, postOffer } from './helpers.mjs';
 
 let s, ev, fake, received = [], status = 201;
 const b64 = s => Buffer.from(s.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
@@ -23,7 +23,7 @@ after(async () => { await s?.stop(); fake?.close(); });
 
 let n = 0;
 const phone = () => `07700 7${String(10000 + ++n).slice(-5)}`;
-const offer = async () => (await s.api('POST', `/api/events/${ev.id}/offers`, driver({ phone: phone() }))).json;
+const offer = async () => (await postOffer(s, ev.id, driver({ phone: phone() }))).json;
 const request = async offerId => (await s.api('POST', `/api/offers/${offerId}/requests`, rider({ phone: phone() }))).json;
 const waitFor = async (pred, ms = 5000) => { for (let t = 0; t < ms; t += 50) { const hit = received.find(pred); if (hit) return hit; await new Promise(r => setTimeout(r, 50)); } return null; };
 
@@ -155,7 +155,7 @@ describe('Alerts (Web Push)', () => {
     assert.equal(count(), 0);
 
     const e = (await s.api('POST', '/api/admin/events', { title: 'Old', venue: 'X', starts_at: new Date(Date.now() + 3600_000).toISOString() }, ADMIN)).json;
-    const o3 = (await s.api('POST', `/api/events/${e.id}/offers`, driver({ phone: phone() }))).json;
+    const o3 = (await postOffer(s, e.id, driver({ phone: phone() }))).json;
     await s.api('POST', '/api/me/push', { endpoint: 'https://fcm.googleapis.com/fcm/send/purge' }, o3.token);
     const db = s.db(); db.prepare('UPDATE events SET starts_at = ? WHERE id = ?').run(new Date(Date.now() - 8 * 86400_000).toISOString(), e.id); db.close();
     await s.api('POST', '/api/admin/purge', {}, ADMIN);

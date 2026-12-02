@@ -9,7 +9,7 @@ Browser ──► Cloudflare
              ├─ website files (dist/): served directly, free and not counted as Worker requests
              └─ /api/*, /.well-known/*, and the app's page addresses ──► Worker (worker/index.ts)
                                                                       └─► D1 database "flowride" (EU jurisdiction)
-             Hourly scheduled job: erases personal data 7 days after each event
+             Scheduled job every 15 min: privacy purge, unused-account clean-up, "confirm your lift" reminders
 ```
 
 The Worker runs the same API code as the Node version (`server/core/`), and CI runs all the tests against both.
@@ -44,6 +44,9 @@ If a limit is ever reached, the site shows an error until midnight UTC. You're n
 The address appears in the job summary as `https://flowride.<your-subdomain>.workers.dev`.
 
 If the first deploy says you need a **workers.dev subdomain**, open *Workers & Pages* in the dashboard once and choose a subdomain, then re-run the job.
+
+## Email alerts (optional)
+See [EMAIL.md](EMAIL.md). Add the `SMTP_*` and `MAIL_FROM` secrets and re-run the deploy.
 
 ## Your own domain (optional)
 Add the domain to Cloudflare (free), then go to *Workers & Pages → flowride → Settings → Domains & Routes → Add custom domain*.

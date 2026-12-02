@@ -146,9 +146,14 @@ jobs:
           CONTROLLER_NAME: ${{ secrets.CONTROLLER_NAME }}
           PRIVACY_EMAIL: ${{ secrets.PRIVACY_EMAIL }}
           SECURITY_EMAIL: ${{ secrets.SECURITY_EMAIL }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          MAIL_FROM: ${{ secrets.MAIL_FROM }}
         run: |
           set -o pipefail
-          node -e 'const k=["ADMIN_TOKEN","DATA_KEY","CONTROLLER_NAME","PRIVACY_EMAIL","SECURITY_EMAIL"];const o={};for(const n of k)if(process.env[n])o[n]=process.env[n];process.stdout.write(JSON.stringify(o))' | npx wrangler secret bulk
+          node -e 'const k=["ADMIN_TOKEN","DATA_KEY","CONTROLLER_NAME","PRIVACY_EMAIL","SECURITY_EMAIL","SMTP_HOST","SMTP_PORT","SMTP_USER","SMTP_PASS","MAIL_FROM"];const o={};for(const n of k)if(process.env[n])o[n]=process.env[n];process.stdout.write(JSON.stringify(o))' | npx wrangler secret bulk
       - name: Check the live site
         if: steps.check.outputs.ready == 'true'
         run: |

@@ -26,7 +26,33 @@ export const onlyNode = TARGET === 'worker' ? 'Node-only behaviour' : false;
 
 /** Start the real server on a free port with a throwaway database. */
 export async function startServer(env = {}) {
+  // Tests use a 10-day confirmation window so the sample events (within the next week) can be
+  // confirmed. Tests of the window itself pass the real values.
+  env = { CONFIRM_OPENS_HOURS: '240', ...env };
   return TARGET === 'worker' ? startWorker(env) : startNode(env);
+}
+
+/** A stand-in for the key the browser derives from a password (the server can't tell the difference). */
+export const fakeKey = () => randomBytes(32).toString('base64url');
+
+/** Signs up a driver (once per name + phone on this server) and returns their session token, or { error }. */
+export async function driverSession(s, { name = 'Usman Farooq', phone = '07700 900111', consent = true, adult = true, whatsapp } = {}) {
+  s._drivers ??= new Map();
+  const k = `${name}|${phone}|${consent}|${adult}`;
+  if (s._drivers.has(k)) return s._drivers.get(k);
+  const r = await s.api('POST', '/api/auth/signup', { email: `d${randomBytes(6).toString('hex')}@example.org`, key: fakeKey(), name, phone, consent, adult, whatsapp });
+  if (r.status !== 201) return { error: r };
+  s._drivers.set(k, r.json.session);
+  return r.json.session;
+}
+
+/** Offers a lift as the driver described by the body's name/phone (signing them up if needed). */
+export async function postOffer(s, eventId, body) {
+  const who = typeof body === 'string' ? {} : { name: body.name, phone: body.phone, consent: body.consent, adult: body.adult, whatsapp: body.whatsapp };
+  for (const k of Object.keys(who)) if (who[k] === undefined) delete who[k];
+  const session = await driverSession(s, who);
+  if (session.error) return session.error;
+  return s.api('POST', `/api/events/${eventId}/offers`, body, session);
 }
 
 async function startWorker(env) {

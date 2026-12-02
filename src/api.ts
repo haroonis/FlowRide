@@ -1,14 +1,18 @@
 export interface EventSummary {
   id: string; title: string; venue: string; address: string; starts_at: string; description: string;
   drivers?: number; seats_left?: number;
+  planned?: number;          // lifts set up but not yet confirmed (count only)
+  opens?: string; closes?: string; // when drivers can confirm lifts for this event
 }
 export interface PublicOffer { id: string; name: string; area: string; depart_time: string; seats: number; seats_left: number; notes: string }
-export interface EventDetail extends EventSummary { offers: PublicOffer[] }
+export interface EventDetail extends EventSummary { offers: PublicOffer[]; planned: number; opens: string; closes: string }
+/** Where a lift stands: hidden until confirmed in its window (opens → closes). */
+export type Listing = 'listed' | 'confirm_now' | 'scheduled' | 'missed' | 'ended';
 export interface Contact { phone: string; whatsapp: boolean }
 export type Status = 'pending' | 'accepted' | 'declined' | 'cancelled';
 export interface OfferView {
   kind: 'offer'; event: EventSummary;
-  offer: { id: string; name: string; area: string; depart_time: string; seats: number; seats_left: number; notes: string; phone: string; whatsapp: boolean; created_at: string };
+  offer: { id: string; name: string; area: string; depart_time: string; seats: number; seats_left: number; notes: string; phone: string; whatsapp: boolean; created_at: string; confirmed_at: string | null; listing: Listing; opens: string; closes: string };
   requests: { id: string; name: string; area: string; passengers: number; message: string; status: Status; created_at: string; contact?: Contact }[];
   alerts: number;
 }
@@ -20,6 +24,13 @@ export interface RequestView {
 }
 export type MeView = OfferView | RequestView;
 export interface SiteConfig { controllerName: string; privacyEmail: string; retentionDays: number; publicUrl: string; hosting: string | null; pushKey: string | null }
+
+export interface Profile {
+  email: string; name: string; phone: string; whatsapp: boolean; email_alerts: boolean; email_available: boolean;
+  defaults: { area: string; seats: number; depart_time: string; notes: string }; created_at: string;
+}
+export interface AccountView { user: Profile; alerts: number; offers: OfferView[] }
+export interface AuthResult { session: string; user: Profile; recovery_code?: string }
 
 export class ApiError extends Error { constructor(public status: number, message: string) { super(message); } }
 
@@ -53,7 +64,7 @@ export const api = {
   config: () => call<SiteConfig>('GET', '/api/config'),
   events: () => call<EventSummary[]>('GET', '/api/events'),
   event: (id: string) => call<EventDetail>('GET', `/api/events/${encodeURIComponent(id)}`),
-  offer: (eventId: string, body: object) => call<{ id: string; token: string }>('POST', `/api/events/${encodeURIComponent(eventId)}/offers`, body),
+  offer: (session: string, eventId: string, body: object) => call<{ id: string; listing: Listing; opens: string; closes: string }>('POST', `/api/events/${encodeURIComponent(eventId)}/offers`, body, session),
   request: (offerId: string, body: object) => call<{ id: string; token: string }>('POST', `/api/offers/${encodeURIComponent(offerId)}/requests`, body),
   me: (token: string) => call<MeView>('GET', '/api/me', undefined, token),
   respond: (token: string, requestId: string, action: 'accept' | 'decline') => call<OfferView>('POST', `/api/me/requests/${requestId}/${action}`, {}, token),
@@ -62,6 +73,25 @@ export const api = {
   exportData: (token: string) => call<object>('GET', '/api/me/export', undefined, token),
   addAlert: (token: string, endpoint: string) => call<{ alerts: boolean }>('POST', '/api/me/push', { endpoint }, token),
   removeAlerts: (token: string) => call<{ alerts: boolean }>('DELETE', '/api/me/push', undefined, token),
+  auth: {
+    signup: (body: object) => call<AuthResult>('POST', '/api/auth/signup', body),
+    login: (email: string, key: string) => call<AuthResult>('POST', '/api/auth/login', { email, key }),
+    reset: (email: string, recovery_code: string, key: string) => call<AuthResult>('POST', '/api/auth/reset', { email, recovery_code, key }),
+    logout: (session: string) => call('POST', '/api/auth/logout', {}, session),
+  },
+  account: {
+    get: (s: string) => call<AccountView>('GET', '/api/account', undefined, s),
+    update: (s: string, body: object) => call<AccountView>('PATCH', '/api/account', body, s),
+    password: (s: string, current_key: string, new_key: string) => call<{ session: string }>('POST', '/api/account/password', { current_key, new_key }, s),
+    exportData: (s: string) => call<object>('GET', '/api/account/export', undefined, s),
+    remove: (s: string, key: string) => call<{ deleted: true }>('DELETE', '/api/account', { key }, s),
+    confirm: (s: string, offerId: string) => call<OfferView>('POST', `/api/account/offers/${offerId}/confirm`, {}, s),
+    share: (s: string, offerId: string, event_id: string, depart_time?: string) => call<{ id: string; listing: Listing; opens: string; closes: string }>('POST', `/api/account/offers/${offerId}/share`, { event_id, depart_time }, s),
+    respond: (s: string, offerId: string, requestId: string, action: 'accept' | 'decline') => call<OfferView>('POST', `/api/account/offers/${offerId}/requests/${requestId}/${action}`, {}, s),
+    removeOffer: (s: string, offerId: string) => call<{ deleted: true }>('DELETE', `/api/account/offers/${offerId}`, undefined, s),
+    addAlert: (s: string, endpoint: string) => call<{ alerts: boolean }>('POST', '/api/account/push', { endpoint }, s),
+    removeAlerts: (s: string) => call<{ alerts: boolean }>('DELETE', '/api/account/push', undefined, s),
+  },
   admin: {
     events: (t: string) => call<(EventSummary & { drivers: number; requests: number; purged_at: string | null })[]>('GET', '/api/admin/events', undefined, t),
     event: (t: string, id: string) => call<any>('GET', `/api/admin/events/${id}`, undefined, t),

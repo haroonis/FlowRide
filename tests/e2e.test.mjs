@@ -37,25 +37,53 @@ describe('E2E on a phone', { skip }, () => {
     await p.context().close();
   });
 
-  test('driver offers seats (blocked until consent + 18+ ticked)', async () => {
+  test('driver creates an account (consent + 18+ required), saves the recovery code and offers seats', async () => {
     driverPage = await phone();
     const p = driverPage;
     await p.goto(s.base);
     await p.getByText(EVENT).click();
     await p.getByRole('button', { name: /offer seats/ }).click();
+    await p.waitForURL(/\/login\?next=/);                     // drivers sign in; riders never have to
+    await p.getByRole('tab', { name: 'Create account' }).click();
     await p.locator('input[name=name]').fill('Usman Farooq');
-    await p.locator('input[name=area]').fill('Chorlton');
-    await p.locator('input[name=depart_time]').fill('12:40');
+    await p.locator('input[name=email]').fill('usman@example.org');
     await p.locator('input[name=phone]').fill('07700 900111');
-    const btn = p.getByRole('button', { name: 'Offer my seats' });
+    await p.locator('input[name=new-password]').fill('short');
+    await p.getByText('Use at least 10 characters').waitFor();
+    await p.locator('input[name=new-password]').fill('three random words here');
+    const btn = p.getByRole('button', { name: 'Create account' });
     assert.ok(await btn.isDisabled());
     await p.locator('input[name=consent]').check();
     assert.ok(await btn.isDisabled());
     await p.locator('input[name=adult]').check();
     await btn.click();
-    await p.getByText('Your lift is listed!').waitFor();
-    const save = await p.getByRole('link', { name: 'Send to myself on WhatsApp' }).getAttribute('href');
-    assert.match(save, /^https:\/\/wa\.me\/\?text=.*%2Fm%2Fo\./);
+    await p.getByTestId('recovery-code').waitFor({ timeout: 20_000 });  // real PBKDF2 in the browser
+    const code = await p.getByTestId('recovery-code').locator('p.font-mono').textContent();
+    assert.match(code, /^[A-Z2-9]{4}(-[A-Z2-9]{4}){3}$/);
+    assert.ok(await p.getByRole('button', { name: 'Continue' }).isDisabled(), 'must confirm the code is saved');
+    await p.locator('input[name=saved]').check();
+    await p.getByRole('button', { name: 'Continue' }).click();
+    await p.getByRole('dialog', { name: 'Offer seats' }).waitFor();   // back on the event with the form open
+    await p.getByText('Offering as Usman Farooq').waitFor();
+    await p.locator('input[name=area]').fill('Chorlton');
+    await p.locator('input[name=depart_time]').fill('12:40');
+    await p.getByRole('button', { name: 'Offer my seats' }).click();
+    await p.getByText('Your lift is saved.').waitFor();
+    await p.locator('[data-listing="listed"]').waitFor();
+    assert.ok(!(await p.evaluate(() => JSON.stringify(localStorage))).includes('three random words'), 'password must never be stored');
+  });
+
+  test('the driver can sign out and back in with their password', async () => {
+    const p = await phone();
+    await p.goto(s.base + '/login');
+    await p.locator('input[name=email]').fill('usman@example.org');
+    await p.locator('input[name=password]').fill('wrong password here');
+    await p.getByRole('button', { name: 'Sign in' }).click();
+    await p.getByRole('alert').filter({ hasText: "don't match" }).waitFor({ timeout: 20_000 });
+    await p.locator('input[name=password]').fill('three random words here');
+    await p.getByRole('button', { name: 'Sign in' }).click();
+    await p.getByTestId('offer-card').waitFor({ timeout: 20_000 });
+    await p.context().close();
   });
 
   test('server-side error is shown in the form (bad phone number)', async () => {
@@ -104,10 +132,10 @@ describe('E2E on a phone', { skip }, () => {
   });
 
   test('private link restores the ride on another phone and hides the token from the URL', async () => {
-    const token = await driverPage.evaluate(() => JSON.parse(localStorage.getItem('flowride:bookings'))[0].token);
+    const token = await riderPage.evaluate(() => JSON.parse(localStorage.getItem('flowride:bookings'))[0].token);
     const p = await phone();
     await p.goto(`${s.base}/m/${token}`);
-    await p.getByText('Fatima Siddiqui').waitFor();
+    await p.getByText("You're in!").waitFor();
     assert.equal(new URL(p.url()).pathname, '/me');
     await p.context().close();
   });

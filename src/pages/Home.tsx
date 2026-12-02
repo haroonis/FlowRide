@@ -26,7 +26,7 @@ export default function Home() {
 
       <section aria-label="How it works" className="grid gap-3 sm:grid-cols-3">
         {[
-          { icon: <Car className="h-5 w-5" />, t: 'Drivers offer seats', d: 'Pick the event, say where you leave from and how many seats.' },
+          { icon: <Car className="h-5 w-5" />, t: 'Drivers offer seats', d: 'Set up a lift any time, then confirm it on the day. It’s listed once confirmed.' },
           { icon: <Users className="h-5 w-5" />, t: 'Riders request a seat', d: 'Choose a car going from near you. The driver accepts or declines.' },
           { icon: <MessageCircle className="h-5 w-5" />, t: 'Chat on WhatsApp', d: 'Numbers are only swapped after the driver accepts. Nothing is public.' },
         ].map((s, i) => (
@@ -59,7 +59,8 @@ export default function Home() {
                   <p className="flex items-center gap-1.5 text-sm text-slate-600"><CalendarDays className="h-4 w-4 shrink-0 text-slate-400" />{fmtWhen(e.starts_at)}</p>
                   <p className="flex items-center gap-1.5 text-sm text-slate-600"><MapPin className="h-4 w-4 shrink-0 text-slate-400" /><span className="truncate">{e.venue}</span></p>
                   <p className="text-xs font-semibold text-brand-dark">
-                    {e.drivers ? `${e.drivers} driver${e.drivers > 1 ? 's' : ''} · ${e.seats_left} seat${e.seats_left === 1 ? '' : 's'} free` : 'No lifts offered yet. Be the first!'}
+                    {e.drivers ? `${e.drivers} driver${e.drivers > 1 ? 's' : ''} · ${e.seats_left} seat${e.seats_left === 1 ? '' : 's'} free` : e.planned ? 'Lifts planned, shown once drivers confirm' : 'No lifts offered yet. Be the first!'}
+                    {e.drivers && e.planned ? ` · ${e.planned} more planned` : ''}
                   </p>
                 </div>
                 <ChevronRight className="h-5 w-5 shrink-0 text-slate-400 group-hover:text-brand" />

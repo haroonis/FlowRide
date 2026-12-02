@@ -35,30 +35,28 @@ async function subscription(create: boolean): Promise<PushSubscription | null> {
 }
 
 /** Turns alerts on for these bookings on this device. */
-export async function enableAlerts(tokens: string[]): Promise<void> {
+export async function enableAlerts(tokens: string[], session: string | null = null): Promise<void> {
   const perm = await Notification.requestPermission();
   if (perm !== 'granted') throw new Error('Alerts were not allowed. You can change this in your browser settings.');
   const sub = await subscription(true);
   if (!sub) throw new Error('Could not turn on alerts');
   try { localStorage.setItem(FLAG, 'on'); } catch {}
-  await Promise.all(tokens.map(t => api.addAlert(t, sub.endpoint)));
+  await Promise.all([...tokens.map(t => api.addAlert(t, sub.endpoint)), ...(session ? [api.account.addAlert(session, sub.endpoint)] : [])]);
 }
 
 /** Makes sure bookings added later also alert this device. Quiet: no prompts. */
 const registered = new Set<string>();
-export async function syncAlerts(tokens: string[]): Promise<void> {
+export async function syncAlerts(tokens: string[], session: string | null = null): Promise<void> {
   if (!alertsWanted()) return;
   const sub = await subscription(false).catch(() => null);
   if (!sub) return;
-  await Promise.all(tokens.filter(t => !registered.has(t)).map(async t => {
-    await api.addAlert(t, sub.endpoint).catch(() => {});
-    registered.add(t);
-  }));
+  const add = (key: string, work: () => Promise<unknown>) => registered.has(key) ? null : work().then(() => registered.add(key), () => {});
+  await Promise.all([...tokens.map(t => add(t, () => api.addAlert(t, sub.endpoint))), session ? add(session, () => api.account.addAlert(session, sub.endpoint)) : null]);
 }
 
-export async function disableAlerts(tokens: string[]): Promise<void> {
+export async function disableAlerts(tokens: string[], session: string | null = null): Promise<void> {
   try { localStorage.removeItem(FLAG); } catch {}
-  await Promise.all(tokens.map(t => api.removeAlerts(t).catch(() => {})));
+  await Promise.all([...tokens.map(t => api.removeAlerts(t).catch(() => {})), session ? api.account.removeAlerts(session).catch(() => {}) : null]);
   const sub = await subscription(false).catch(() => null);
   await sub?.unsubscribe().catch(() => {});
 }

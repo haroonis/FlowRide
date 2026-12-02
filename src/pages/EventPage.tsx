@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { CalendarDays, Car, ChevronLeft, Clock, MapPin, MessageCircle, Share2, UserRound, Users } from 'lucide-react';
-import { api, type EventDetail, type PublicOffer } from '../api';
-import { eventUrl, fmt12, fmtWhen, waShare } from '../format';
+import { CalendarDays, Car, ChevronLeft, Clock, EyeOff, Hourglass, MapPin, MessageCircle, Share2, UserRound, Users } from 'lucide-react';
+import { api, type EventDetail, type Profile, type PublicOffer } from '../api';
+import { eventUrl, fmt12, fmtWhen, prettyPhone, waShare } from '../format';
 import { shareLink } from '../native';
 import { linkProps, navigate } from '../router';
 import { save } from '../store';
+import { useSession } from '../session';
 import { Alert, Button, Check, Field, LinkButton, Sheet, Spinner, useToast } from '../ui';
 
 export default function EventPage({ id }: { id: string }) {
@@ -13,13 +14,18 @@ export default function EventPage({ id }: { id: string }) {
   const [offering, setOffering] = useState(false);
   const [requesting, setRequesting] = useState<PublicOffer | null>(null);
   const [toast, showToast] = useToast();
+  const session = useSession();
 
   const load = useCallback(() => api.event(id).then(setEv, e => setError(e.message)), [id]);
   useEffect(() => { load(); }, [load]);
+  // Back from signing in with ?offer=1: open the form straight away.
+  useEffect(() => { if (session && new URLSearchParams(window.location.search).get('offer') === '1') setOffering(true); }, [session]);
 
   if (error) return <Alert>{error} <a {...linkProps('/')} className="font-semibold underline">Back to events</a></Alert>;
   if (!ev) return <Spinner />;
   const started = new Date(ev.starts_at).getTime() < Date.now();
+  const offersClosed = Date.now() >= new Date(ev.closes).getTime();
+  const startOffer = () => session ? setOffering(true) : navigate(`/login?next=${encodeURIComponent(`/e/${ev.id}?offer=1`)}`);
   const shareText = `Need a lift or got spare seats for ${ev.title} (${fmtWhen(ev.starts_at)})? Sort it on FlowRide:`;
 
   return (
@@ -35,22 +41,34 @@ export default function EventPage({ id }: { id: string }) {
         {ev.description && <p className="text-slate-300">{ev.description}</p>}
         <div className="flex flex-wrap gap-2 pt-2">
           <LinkButton variant="wa" external href={waShare(`${shareText} ${eventUrl(ev.id)}`)}><MessageCircle className="h-4 w-4" />Share to WhatsApp group</LinkButton>
-          <Button variant="outline" className="border-slate-600 bg-transparent text-white hover:text-white"
+          <Button variant="onDark"
             onClick={async () => { const r = await shareLink(ev.title, shareText, eventUrl(ev.id)); if (r === 'copied') showToast('Link copied'); }}>
             <Share2 className="h-4 w-4" />Share
           </Button>
         </div>
       </section>
 
-      {started ? <Alert tone="info">This event has started, so new lifts can't be arranged.</Alert> : (
-        <Button className="w-full py-4 text-lg" onClick={() => setOffering(true)}><Car className="h-5 w-5" />I'm driving: offer seats</Button>
-      )}
+      {started ? <Alert tone="info">This event has started, so new lifts can't be arranged.</Alert>
+        : offersClosed ? <Alert tone="info">New lifts for this event closed {fmtWhen(ev.closes)}, 30 minutes before it starts.</Alert>
+        : (
+          <div className="space-y-1.5">
+            <Button className="w-full py-4 text-lg" onClick={startOffer}><Car className="h-5 w-5" />I'm driving: offer seats</Button>
+            {!session && <p className="text-center text-xs text-slate-500">Drivers sign in so they can manage lifts and share them again. Riders don't need an account.</p>}
+          </div>
+        )}
 
       <section className="space-y-3">
         <h2 className="text-lg font-bold">Lifts on offer ({ev.offers.length})</h2>
+        <p className="flex items-start gap-2 text-sm text-slate-600"><EyeOff className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />Lifts only appear here once their driver confirms they're still going, from {fmtWhen(ev.opens)} (24 hours before).</p>
+        {ev.planned > 0 && (
+          <p className="flex items-start gap-2 rounded-xl bg-sky-50 p-3 text-sm text-sky-900" data-testid="planned">
+            <Hourglass className="mt-0.5 h-4 w-4 shrink-0" />
+            {ev.planned === 1 ? '1 more driver plans' : `${ev.planned} more drivers plan`} to go. Their lift{ev.planned === 1 ? '' : 's'} will appear here once confirmed, so check back nearer the time.
+          </p>
+        )}
         {ev.offers.length === 0 && (
           <div className="card space-y-2 p-6 text-center text-slate-600">
-            <p className="font-semibold">No lifts offered yet.</p>
+            <p className="font-semibold">No confirmed lifts yet.</p>
             <p className="text-sm">Share this page in your community WhatsApp group so drivers can add their spare seats.</p>
           </div>
         )}
@@ -107,22 +125,38 @@ function Consent({ consent, adult, setConsent, setAdult, who }: { consent: boole
 }
 
 function OfferForm({ ev, onClose }: { ev: EventDetail; onClose: () => void }) {
-  const [f, set] = useForm({ name: '', area: '', depart_time: '', seats: '3', phone: '', notes: '', whatsapp: true, consent: false, adult: false });
+  const session = useSession();
+  const [f, set] = useForm({ area: '', depart_time: '', seats: '3', notes: '' });
+  const [profile, setProfile] = useState<Profile | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  useEffect(() => {
+    if (!session) return;
+    api.account.get(session).then(a => {
+      setProfile(a.user);
+      const d = a.user.defaults;
+      set('area')(d.area); set('depart_time')(d.depart_time); set('seats')(String(d.seats || 3)); set('notes')(d.notes);
+    }, () => {});
+  }, [session]);
+  const now = Date.now();
+  const listedNow = now >= new Date(ev.opens).getTime();
   const submit = async (e: FormEvent) => {
     e.preventDefault();
+    if (!session) return;
     setBusy(true); setError('');
     try {
-      const r = await api.offer(ev.id, { ...f, seats: Number(f.seats) });
-      save({ token: r.token, kind: 'offer', eventId: ev.id, title: ev.title, startsAt: ev.starts_at });
+      await api.offer(session, ev.id, { ...f, seats: Number(f.seats) });
+      // Remember this as the usual lift, so next time is one tap.
+      api.account.update(session, { defaults: { area: f.area, seats: Number(f.seats), depart_time: f.depart_time, notes: f.notes } }).catch(() => {});
       navigate('/me?new=offer');
     } catch (err: any) { setError(err.message); setBusy(false); }
   };
+  // Wait for the saved "usual lift" so it can't overwrite anything the driver types.
+  if (!profile) return <Sheet title="Offer seats" onClose={onClose}><Spinner label="Loading your details…" /></Sheet>;
   return (
     <Sheet title="Offer seats" onClose={onClose}>
       <form onSubmit={submit} className="space-y-4" noValidate>
-        <Field label="Your name"><input className="field" name="name" autoComplete="given-name" required maxLength={40} value={f.name} onChange={set('name')} /></Field>
+        {profile && <p className="rounded-xl bg-slate-50 p-3 text-sm text-slate-600">Offering as <b>{profile.name}</b>. Riders you accept will see your number ({prettyPhone(profile.phone)}). <a {...linkProps('/account')} className="font-semibold text-brand">Change</a></p>}
         <div className="grid grid-cols-2 gap-3">
           <Field label="Leaving from" hint="Area or postcode start, e.g. M14"><input className="field" name="area" required maxLength={40} value={f.area} onChange={set('area')} placeholder="Fallowfield" /></Field>
           <Field label="Leaving at"><input className="field" name="depart_time" type="time" required value={f.depart_time} onChange={set('depart_time')} /></Field>
@@ -132,16 +166,14 @@ function OfferForm({ ev, onClose }: { ev: EventDetail; onClose: () => void }) {
             {[1, 2, 3, 4, 5, 6, 7].map(n => <option key={n} value={n}>{n}</option>)}
           </select>
         </Field>
-        <Field label="Mobile number" hint="Only shown to riders you accept">
-          <input className="field" name="phone" type="tel" inputMode="tel" autoComplete="tel" required value={f.phone} onChange={set('phone')} placeholder="07700 900123" />
-        </Field>
-        <Check name="whatsapp" checked={f.whatsapp} onChange={set('whatsapp')}>Riders can message me on WhatsApp</Check>
         <Field label="Notes (optional)" hint="e.g. 'Can pick up along Wilmslow Rd'. Please don't include personal details.">
           <input className="field" name="notes" maxLength={200} value={f.notes} onChange={set('notes')} />
         </Field>
-        <Consent who="riders I accept" consent={f.consent} adult={f.adult} setConsent={set('consent')} setAdult={set('adult')} />
+        {listedNow
+          ? <Alert tone="success">This event is less than 24 hours away, so offering now confirms you're going: your lift is listed straight away.</Alert>
+          : <Alert tone="info"><b>Your lift won't be shown to riders yet.</b> To make sure lifts are real, you confirm it's still on between <b>{fmtWhen(ev.opens)}</b> and <b>{fmtWhen(ev.closes)}</b>. It's listed as soon as you confirm, and we'll remind you when it's time.</Alert>}
         {error && <Alert>{error}</Alert>}
-        <Button type="submit" className="w-full py-3.5" busy={busy} disabled={!f.consent || !f.adult}>Offer my seats</Button>
+        <Button type="submit" className="w-full py-3.5" busy={busy} disabled={!f.area || !f.depart_time}>{listedNow ? 'Offer my seats' : 'Save my lift'}</Button>
       </form>
     </Sheet>
   );

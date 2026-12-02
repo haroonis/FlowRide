@@ -2,7 +2,7 @@
 // lifecycle surprises (people deleting things mid-flow).
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { startServer, driver, rider, ADMIN } from './helpers.mjs';
+import { startServer, driver, rider, ADMIN, postOffer } from './helpers.mjs';
 import { normalisePhone } from '../server/core/phone.ts';
 import { fmtTime, fmtDate, fmt12, prettyPhone, waLink, waShare } from '../src/format.ts';
 
@@ -13,7 +13,7 @@ after(() => s?.stop());
 let n = 0;
 const uniquePhone = () => `07700 9${String(10000 + ++n).slice(-5)}`;
 const offer = async (o = {}, eventId = ev.id) => {
-  const r = await s.api('POST', `/api/events/${eventId}/offers`, driver({ phone: uniquePhone(), ...o }));
+  const r = await postOffer(s, eventId, driver({ phone: uniquePhone(), ...o }));
   assert.equal(r.status, 201, r.text); return r.json;
 };
 const request = (offerId, o = {}) => s.api('POST', `/api/offers/${offerId}/requests`, rider({ phone: uniquePhone(), ...o }));
@@ -34,7 +34,7 @@ describe('Names from a real community', () => {
   });
 
   test('a name made only of invisible characters is rejected', async () => {
-    const r = await s.api('POST', `/api/events/${ev.id}/offers`, driver({ name: '​‌⁠﻿', phone: uniquePhone() }));
+    const r = await postOffer(s, ev.id, driver({ name: '​‌⁠﻿', phone: uniquePhone() }));
     assert.equal(r.status, 400);
     assert.match(r.json.error, /Name is required/);
   });
@@ -180,24 +180,29 @@ describe('Numbers at the limits', () => {
     assert.equal((await request(o.id, patch)).status, status);
   });
   for (const [t, ok] of [['00:00', true], ['23:59', true], ['24:00', false], ['9:30', false], ['12:60', false], ['noon', false]]) test(`departure "${t}"`, async () => {
-    const r = await s.api('POST', `/api/events/${ev.id}/offers`, driver({ depart_time: t, phone: uniquePhone() }));
+    const r = await postOffer(s, ev.id, driver({ depart_time: t, phone: uniquePhone() }));
     assert.equal(r.status, ok ? 201 : 400);
   });
   test('8 seats is the maximum (minibus), 9 is refused', async () => {
-    assert.equal((await s.api('POST', `/api/events/${ev.id}/offers`, driver({ seats: 8, phone: uniquePhone() }))).status, 201);
-    assert.equal((await s.api('POST', `/api/events/${ev.id}/offers`, driver({ seats: 9, phone: uniquePhone() }))).status, 400);
+    assert.equal((await postOffer(s, ev.id, driver({ seats: 8, phone: uniquePhone() }))).status, 201);
+    assert.equal((await postOffer(s, ev.id, driver({ seats: 9, phone: uniquePhone() }))).status, 400);
   });
 });
 
 describe('Timing boundaries', () => {
-  test('sign-ups close the moment the event starts', async () => {
-    const e = await newEvent(1500);
-    const o = await offer({}, e.id);
+  test('new lifts close 30 minutes before the start; seat requests close at the start', async () => {
+    const soon = await newEvent(20 * 60_000, 'Starts in 20 minutes');
+    const late = await postOffer(s, soon.id, driver({ phone: uniquePhone() }));
+    assert.equal(late.status, 409);
+    assert.match(late.json.error, /too late/);
+    // A server where lifts can be confirmed up to the start, to check requests close at the start.
+    const t = await startServer({ CONFIRM_CLOSES_MINUTES: '0', RATE_LIMIT: '1000' });
+    const e = (await t.api('POST', '/api/admin/events', { title: 'Now', venue: 'X', starts_at: new Date(Date.now() + 1500).toISOString() }, ADMIN)).json;
+    const o = (await postOffer(t, e.id, driver({ phone: uniquePhone() }))).json;
     await new Promise(r => setTimeout(r, 1700));
-    assert.equal((await s.api('POST', `/api/events/${e.id}/offers`, driver({ phone: uniquePhone() }))).status, 409);
-    assert.equal((await request(o.id)).status, 409);
-    // existing matches still work for late arrivals
-    assert.equal((await s.api('GET', '/api/me', undefined, o.token)).status, 200);
+    assert.equal((await t.api('POST', `/api/offers/${o.id}/requests`, rider({ phone: uniquePhone() }))).status, 409);
+    assert.equal((await t.api('GET', '/api/me', undefined, o.token)).status, 200); // existing matches still work
+    await t.stop();
   });
 
   test('an event stays listed for 3 hours after it starts, then disappears', async () => {

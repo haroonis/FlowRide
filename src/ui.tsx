@@ -6,7 +6,7 @@ import type { Contact } from './api';
 
 const cx = (...c: (string | false | null | undefined)[]) => c.filter(Boolean).join(' ');
 
-type BtnProps = React.ButtonHTMLAttributes<HTMLButtonElement> & { variant?: 'primary' | 'outline' | 'ghost' | 'danger' | 'wa'; busy?: boolean };
+type BtnProps = React.ButtonHTMLAttributes<HTMLButtonElement> & { variant?: 'primary' | 'outline' | 'ghost' | 'danger' | 'wa' | 'onDark'; busy?: boolean };
 export function Button({ variant = 'primary', busy, className, children, disabled, ...rest }: BtnProps) {
   const v = {
     primary: 'bg-brand text-white hover:bg-brand-dark',
@@ -14,6 +14,7 @@ export function Button({ variant = 'primary', busy, className, children, disable
     ghost: 'text-slate-600 hover:bg-slate-100',
     danger: 'bg-white border border-red-200 text-red-700 hover:bg-red-50',
     wa: 'bg-wa text-white hover:brightness-110',
+    onDark: 'border border-slate-500 text-white hover:bg-white/10',
   }[variant];
   return (
     <button {...rest} disabled={disabled || busy}
@@ -28,6 +29,7 @@ export function LinkButton({ to, href, variant = 'primary', className, children,
   const v = {
     primary: 'bg-brand text-white hover:bg-brand-dark', outline: 'border border-slate-300 bg-white text-slate-800 hover:border-brand hover:text-brand',
     ghost: 'text-slate-600 hover:bg-slate-100', danger: 'text-red-700', wa: 'bg-wa text-white hover:brightness-110',
+    onDark: 'border border-slate-500 text-white hover:bg-white/10',
   }[variant];
   const props = to ? linkProps(to) : { href, ...(external ? { target: '_blank', rel: 'noopener noreferrer' } : {}) };
   return <a {...props} className={cx('inline-flex min-h-11 items-center justify-center gap-2 rounded-xl px-4 py-2.5 font-semibold transition active:scale-[.98]', v, className)}>{children}</a>;
